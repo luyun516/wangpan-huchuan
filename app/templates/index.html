@@ -1,0 +1,1325 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>多网盘互传</title>
+<style>
+:root{
+  --bg:#edf4fc; --paper:#f6faff; --panel:rgba(255,255,255,.88); --panel-2:#e6effa; --line:#d3e1f2;
+  --text:#1f3350; --muted:#6b7f99; --accent:#2f80ed; --accent-2:#12b5c9;
+  --danger:#e04b52; --warn:#d99115; --ok:#1fa855;
+  --paper-tex:url("data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyMDAiIGhlaWdodD0iMjAwIj48ZmlsdGVyIGlkPSJwIj48ZmVUdXJidWxlbmNlIHR5cGU9ImZyYWN0YWxOb2lzZSIgYmFzZUZyZXF1ZW5jeT0iMC4wMzUiIG51bU9jdGF2ZXM9IjUiIHN0aXRjaFRpbGVzPSJzdGl0Y2giLz48ZmVDb2xvck1hdHJpeCB0eXBlPSJzYXR1cmF0ZSIgdmFsdWVzPSIwIi8+PC9maWx0ZXI+PHJlY3Qgd2lkdGg9IjEwMCUiIGhlaWdodD0iMTAwJSIgZmlsdGVyPSJ1cmwoI3ApIiBvcGFjaXR5PSIwLjMyIi8+PC9zdmc+");
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{
+  color:var(--text);
+  display:flex;
+  align-items:flex-start;
+  font:14px/1.6 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+  min-height:100vh;
+  background:
+    radial-gradient(900px 620px at 10% 0%, rgba(255,255,255,.85), transparent 60%),
+    radial-gradient(820px 560px at 92% 100%, rgba(180,210,245,.45), transparent 62%),
+    radial-gradient(700px 500px at 60% 45%, rgba(220,235,250,.50), transparent 65%),
+    #edf4fc;
+  background-attachment:fixed;
+}
+a{color:var(--accent);text-decoration:none}
+.wrap{max-width:1180px;margin:0 auto;padding:0 18px 60px}
+header{position:sticky;top:0;z-index:20;border-bottom:1px solid rgba(255,255,255,.6);
+  background:
+    linear-gradient(120deg, rgba(255,255,255,.62), rgba(226,240,255,.72)),
+    linear-gradient(120deg,#eaf3ff,#d9eaff);
+  box-shadow:0 10px 30px rgba(40,90,150,.15), inset 0 -2px 10px rgba(255,255,255,.75)}
+header::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:3px;
+  background:linear-gradient(90deg,#4a90e2,#2f80ed,#12b5c9,#6aa9ff);opacity:.6}
+/* ---- 左侧边栏 ---- */
+.side{width:212px;flex:0 0 212px;position:sticky;top:0;height:100vh;display:flex;flex-direction:column;
+  padding:22px 14px 18px;gap:18px;border-right:1px solid rgba(210,226,244,.9);
+  background:linear-gradient(180deg,rgba(255,255,255,.92),rgba(232,243,255,.86));
+  box-shadow:6px 0 26px rgba(40,90,150,.07);backdrop-filter:blur(8px);z-index:30}
+.side .logo{margin-left:6px;flex-wrap:wrap;line-height:1.3}
+.main{flex:1;min-width:0}
+.side-foot{margin-top:auto;font-size:11.5px;color:var(--muted);line-height:1.7;padding:10px 8px;
+  border-top:1px solid var(--line)}
+.side-foot b{color:var(--accent);font-weight:700}
+.logo{font-size:18px;font-weight:800;letter-spacing:.4px;display:flex;align-items:center;gap:9px;
+  background:linear-gradient(92deg,#1e5fbf 0%,#2f80ed 50%,#12b5c9 100%);
+  -webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;color:transparent}
+.logo i{width:26px;height:26px;border-radius:8px;display:inline-block;flex:none;
+  background:linear-gradient(135deg,#9cc8ff,#2f80ed 55%,#62d6e8);
+  border:1px solid rgba(255,255,255,.8);
+  box-shadow:0 0 16px rgba(255,255,255,.8),0 3px 8px rgba(47,128,237,.28)}
+nav{display:flex;flex-direction:column;gap:6px}
+nav button{background:none;border:0;padding:11px 13px;border-radius:12px;cursor:pointer;font-size:14px;font-weight:600;
+  color:#2b4463;-webkit-text-fill-color:currentColor;text-align:left;width:100%;
+  display:flex;align-items:center;gap:9px;transition:.16s;font-family:inherit}
+nav button::before{content:"";width:6px;height:6px;border-radius:2px;background:#a9c6e8;flex:none;transition:.16s}
+nav button:hover{background:rgba(47,128,237,.10);color:var(--accent)}
+nav button:hover::before{background:var(--accent)}
+nav button.on{background:linear-gradient(135deg,#2f80ed,#1e5fbf);color:#fff;-webkit-text-fill-color:#fff;
+  box-shadow:0 6px 16px rgba(47,128,237,.32)}
+nav button.on::before{background:#fff;box-shadow:0 0 8px rgba(255,255,255,.8)}
+.card{background:linear-gradient(158deg,rgba(255,255,255,.95),rgba(244,250,255,.86));
+  border:1px solid rgba(255,255,255,.95);border-radius:16px;padding:20px;margin-top:18px;
+  box-shadow:0 10px 30px rgba(40,90,150,.10), inset 0 1px 0 rgba(255,255,255,.98)}
+.card h3{font-size:15px;margin-bottom:4px;display:flex;align-items:center;gap:8px;position:relative;padding-left:12px;
+  background:linear-gradient(92deg,#1e5fbf 0%,#2f80ed 55%,#12b5c9 100%);
+  -webkit-background-clip:text;background-clip:text;-webkit-text-fill-color:transparent;color:transparent}
+.card h3::before{content:"";position:absolute;left:0;top:2px;bottom:2px;width:4px;border-radius:3px;
+  background:linear-gradient(180deg,#2f80ed,#1e5fbf)}
+.card h3 .tag,.card h3 .meta,.card h3 .badge{
+  -webkit-text-fill-color:initial;-webkit-background-clip:border-box;background-clip:border-box}
+.hint{color:var(--muted);font-size:12.5px;margin-bottom:14px;line-height:1.7}
+.grid{display:grid;gap:14px}
+.g2{grid-template-columns:repeat(auto-fit,minmax(260px,1fr))}
+label{display:block;font-size:12.5px;color:var(--muted);margin-bottom:6px}
+input,select,textarea{width:100%;background:#ffffff;border:1px solid var(--line);color:var(--text);
+  padding:10px 12px;border-radius:9px;font-size:13.5px;font-family:inherit;outline:none;
+  box-shadow:inset 0 1px 3px rgba(40,90,150,.05)}
+input:focus,textarea:focus,select:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(59,125,224,.12)}
+textarea{resize:vertical;min-height:56px}
+.btn{display:inline-flex;align-items:center;gap:6px;background:linear-gradient(135deg,#3b7de0,#2f9fd8);color:#fff;border:0;
+  padding:9px 16px;border-radius:9px;cursor:pointer;font-size:13.5px;font-weight:500;
+  box-shadow:0 3px 10px rgba(59,125,224,.22)}
+.btn:hover{filter:brightness(1.08)}
+.btn:disabled{opacity:.5;cursor:not-allowed}
+.btn.ghost{background:#ffffff;color:var(--text);border:1px solid var(--line);box-shadow:none}
+.btn.danger{background:linear-gradient(135deg,#e04b52,#e0743f)}
+.btn.sm{padding:6px 11px;font-size:12.5px;border-radius:7px}
+.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.tag{font-size:11.5px;padding:2px 8px;border-radius:20px;background:#e6effa;color:var(--muted);white-space:nowrap}
+.tag.ok{background:rgba(48,200,94,.14);color:var(--ok)}
+.tag.err{background:rgba(229,72,77,.15);color:var(--danger)}
+.tag.run{background:rgba(47,128,237,.14);color:#2f6fd0}
+.tag-blue{font-size:11.5px;padding:2px 8px;border-radius:20px;background:rgba(47,128,237,.14);color:#2f6fd0;white-space:nowrap}
+.tag-green{font-size:11.5px;padding:2px 8px;border-radius:20px;background:rgba(48,200,94,.14);color:var(--ok);white-space:nowrap}
+.tag-orange{font-size:11.5px;padding:2px 8px;border-radius:20px;background:rgba(245,165,36,.15);color:var(--warn);white-space:nowrap}
+.tag-red{font-size:11.5px;padding:2px 8px;border-radius:20px;background:rgba(229,72,77,.15);color:var(--danger);white-space:nowrap}
+.tag-gray{font-size:11.5px;padding:2px 8px;border-radius:20px;background:#e6effa;color:var(--muted);white-space:nowrap}
+#job-tabs .tab{padding:3px 12px;border-radius:16px;font-size:12.5px;background:transparent;color:var(--muted);border:1px solid var(--line)}
+#job-tabs .tab.active{background:var(--accent,#2f80ed);color:#fff;border-color:var(--accent,#2f80ed)}
+.badge{display:inline-block;min-width:16px;padding:0 5px;margin-left:3px;border-radius:9px;
+  background:#e05c5c;color:#fff;font-size:10.5px;line-height:16px;text-align:center;vertical-align:middle}
+.meta{color:var(--muted);font-size:12.5px;margin-top:6px;word-break:break-all}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:middle}
+th{color:var(--muted);font-weight:500;font-size:12px;position:sticky;top:0;background:var(--panel)}
+tr:hover td{background:rgba(47,128,237,.06)}
+.scroll{max-height:480px;overflow:auto;border:1px solid var(--line);border-radius:10px}
+/* ---- 历史记录：文件名 + 搬运路线 ---- */
+.nm{display:flex;align-items:center;gap:9px;font-weight:600;font-size:13.5px;min-width:0}
+.nm-ic{width:26px;height:26px;border-radius:9px;flex:none;display:flex;align-items:center;justify-content:center;
+  background:linear-gradient(135deg,#eaf3ff,#d8e8fb);color:#2f80ed;font-size:13px;border:1px solid #dbe8f8}
+.nm-t{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.route{display:flex;align-items:center;gap:7px;flex-wrap:nowrap}
+.rc{display:inline-flex;align-items:center;gap:7px;padding:3px 10px 3px 3px;border-radius:20px;
+  background:#f3f8ff;border:1px solid #dbe8f8;font-size:12.5px;font-weight:700;color:#26405f;white-space:nowrap}
+.rc i{width:22px;height:22px;border-radius:7px;display:flex;align-items:center;justify-content:center;
+  color:#fff;font-size:11.5px;font-weight:800;font-style:normal;flex:none}
+.ra{color:#a8c8ea;font-weight:800;font-size:13px;flex:none}
+.rc.sm{padding:2px 9px 2px 2px;font-size:11.5px;gap:5px;font-weight:700}
+.rc.sm i{width:18px;height:18px;border-radius:6px;font-size:10px}
+.tr-route{display:flex;align-items:center;gap:6px;margin-top:5px;flex-wrap:nowrap;overflow:hidden}
+.toast{position:fixed;right:20px;bottom:20px;background:#ffffff;border:1px solid var(--line);
+  padding:12px 18px;border-radius:10px;font-size:13.5px;opacity:0;transform:translateY(10px);
+  transition:.25s;z-index:99;max-width:380px;box-shadow:0 8px 30px rgba(40,90,150,.20)}
+.toast.show{opacity:1;transform:translateY(0)}
+.toast.ok{border-color:var(--ok)} .toast.err{border-color:var(--danger)}
+.pane{display:none} .pane.on{display:block}
+.empty{text-align:center;color:var(--muted);padding:36px 10px;font-size:13px}
+code{background:var(--panel-2);padding:2px 6px;border-radius:5px;font-size:12px}
+.logline{font-family:ui-monospace,Menlo,monospace;font-size:12.3px;padding:5px 0;border-bottom:1px solid rgba(47,128,237,.12);display:flex;gap:10px}
+.logline time{color:var(--muted);flex-shrink:0}
+.logline.error{color:#d6455e} .logline.warn{color:#b8801a}
+.cloud-block{border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px;background:rgba(255,255,255,.55)}
+.cloud-block h4{font-size:14px;margin-bottom:4px}
+
+/* ---- 下载器风格：统计卡 ---- */
+.stat-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin:18px 0 14px}
+.stat-card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:14px 16px;position:relative;overflow:hidden}
+.stat-card::before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px;background:var(--line)}
+.stat-card.act::before{background:#4a90e2} .stat-card.ok::before{background:#2fa36b} .stat-card.err::before{background:#d6455e} .stat-card.spd::before{background:#2f80ed}
+.stat-label{font-size:12px;color:var(--muted);margin-bottom:6px}
+.stat-value{font-size:24px;font-weight:700;line-height:1.1;font-variant-numeric:tabular-nums}
+.stat-card.spd .stat-value{font-size:20px}
+
+/* ---- 下载器风格：总进度 ---- */
+.overall-bar{height:10px;background:var(--panel-2);border-radius:6px;overflow:hidden;border:1px solid var(--line)}
+.overall-fill{height:100%;width:0%;background:linear-gradient(90deg,#4a90e2,#2f80ed);border-radius:6px;transition:width .4s ease}
+
+/* ---- 下载器风格：任务行 ---- */
+.tr-list{display:flex;flex-direction:column;gap:8px}
+.tr-item{display:flex;gap:12px;align-items:center;border:1px solid var(--line);border-radius:12px;padding:10px 12px;background:rgba(255,255,255,.62)}
+.tr-item.active{border-color:#b9d5f2;background:rgba(240,247,255,.85)}
+.tr-item.fail{border-color:#f0c2c8;background:rgba(255,245,246,.85)}
+.tr-item.paused{border-color:#f0d9a8;background:rgba(255,251,242,.9)}
+.tr-cb{width:auto;flex-shrink:0}
+.tr-icon{font-size:22px;flex-shrink:0;width:34px;height:34px;border-radius:11px;display:flex;align-items:center;justify-content:center;
+  background:linear-gradient(135deg,#eaf3ff,#d8e8fb);color:#2f80ed;border:1px solid #dbe8f8}
+.tr-main{flex:1;min-width:0}
+.tr-name{font-size:13.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tr-sub{font-size:11.5px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px}
+.tr-progrow{display:flex;align-items:center;gap:11px;margin-top:7px}
+.tr-bar{flex:1;height:10px;background:var(--panel-2);border-radius:6px;overflow:hidden;border:1px solid rgba(0,0,0,.04)}
+.tr-fill{height:100%;background:linear-gradient(90deg,#4a90e2,#2f80ed);border-radius:6px;transition:width .35s ease}
+.tr-fill.done{background:linear-gradient(90deg,#3fbf82,#2fa36b)} .tr-fill.fail{background:linear-gradient(90deg,#e3707f,#d6455e)}
+.tr-fill.paused{background:linear-gradient(90deg,#f7d489,#e0a020)}
+.tr-pct{font-size:15px;font-weight:800;min-width:52px;text-align:right;font-variant-numeric:tabular-nums;
+  color:var(--text);letter-spacing:.3px;flex-shrink:0}
+.tr-pct.done{color:#2fa36b} .tr-pct.fail{color:#d6455e}
+.tr-pct.paused{color:#c08a1c}
+.tr-stats{display:flex;flex-wrap:wrap;gap:12px;font-size:11.5px;color:var(--muted);margin-top:6px;font-variant-numeric:tabular-nums}
+.tr-stats b{color:var(--text);font-weight:600}
+.tr-side{display:flex;flex-direction:column;align-items:flex-end;gap:6px;flex-shrink:0;min-width:88px}
+.w-row{display:flex;align-items:center;gap:9px;padding:8px 10px;border-bottom:1px solid var(--line);font-size:13px}
+.w-row:last-child{border-bottom:0}
+.w-row.on{background:rgba(47,128,237,.08)}
+.w-row:hover{background:rgba(47,128,237,.05)}
+.modal-mask{position:fixed;inset:0;background:rgba(15,35,65,.45);display:flex;align-items:center;justify-content:center;z-index:80;padding:20px}
+.modal-box{background:#fff;border-radius:18px;padding:24px 26px;width:min(860px,96vw);max-height:88vh;
+  overflow:auto;box-shadow:0 24px 70px rgba(10,40,90,.38)}
+.modal-box h3{font-size:17px}
+.cloud-icons{display:grid;grid-template-columns:repeat(auto-fill,minmax(122px,1fr));gap:9px}
+.cloud-icons.tgt{grid-template-columns:repeat(auto-fill,minmax(178px,1fr));gap:11px}
+.cloud-icons.tgt .cloud-chip{padding:12px 13px;font-size:13px;border-radius:13px}
+.cloud-icons.tgt .cloud-ic{width:32px;height:32px;font-size:15px;border-radius:10px}
+.steps{display:flex;align-items:center;gap:8px;margin-top:4px}
+.sdot{display:flex;align-items:center;gap:6px;font-size:12px;font-weight:600;color:#9aabbf}
+.sdot i{width:18px;height:18px;border-radius:50%;display:flex;align-items:center;justify-content:center;
+  font-style:normal;font-size:11px;font-weight:700;background:#dbe6f3;color:#7c8fa6}
+.sdot.on{color:var(--accent)}
+.sdot.on i{background:var(--accent);color:#fff}
+.sline{width:26px;height:2px;background:#dbe6f3;border-radius:2px}
+.cloud-chip{display:flex;align-items:center;gap:8px;padding:9px 11px;border:1px solid var(--line);border-radius:12px;
+  background:rgba(255,255,255,.75);cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text);transition:.15s;text-align:left}
+.cloud-chip:hover{border-color:#a9c9ef;background:#f2f8ff}
+.cloud-chip.on{border-color:var(--accent);background:rgba(47,128,237,.10);box-shadow:0 0 0 2px rgba(47,128,237,.16)}
+.cloud-chip.off{opacity:.55;filter:grayscale(1);cursor:not-allowed;background:#f2f6fb}
+.cloud-chip.off:hover{border-color:var(--line);background:#f2f6fb}
+.cloud-ic{width:26px;height:26px;border-radius:8px;display:flex;align-items:center;justify-content:center;
+  color:#fff;font-size:13px;font-weight:700;flex-shrink:0}
+.cloud-chip .dot{width:7px;height:7px;border-radius:50%;background:#ccd9e8;margin-left:auto;flex-shrink:0}
+.cloud-chip .dot.ok{background:#2fa36b}
+/* ---- 网盘大图标主页 ---- */
+.drive-hero{margin:22px 0 6px;display:flex;align-items:flex-end;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.drive-hero h2{font-size:19px;font-weight:800;color:var(--text);letter-spacing:.3px}
+.drive-hero p{font-size:12.5px;color:var(--muted);margin-top:5px}
+.drive-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(196px,1fr));gap:16px;margin-top:16px}
+.drive-card{position:relative;background:linear-gradient(160deg,#fff,rgba(244,250,255,.92));
+  border:1px solid var(--line);border-radius:20px;padding:26px 18px 20px;cursor:pointer;
+  transition:transform .18s ease,box-shadow .18s ease,border-color .18s ease;text-align:center;
+  box-shadow:0 8px 24px rgba(40,90,150,.08), inset 0 1px 0 rgba(255,255,255,.9)}
+.drive-card:hover{transform:translateY(-4px);border-color:#9fc3ec;box-shadow:0 16px 38px rgba(47,128,237,.20)}
+.drive-card:active{transform:translateY(-1px)}
+.drive-logo{pointer-events:none;width:74px;height:74px;border-radius:22px;margin:0 auto 15px;display:flex;align-items:center;justify-content:center;
+  color:#fff;font-size:32px;font-weight:800;letter-spacing:1px;
+  box-shadow:0 10px 24px rgba(20,60,120,.22), inset 0 2px 6px rgba(255,255,255,.45)}
+.drive-name{font-size:15.5px;font-weight:800;color:var(--text);margin-bottom:8px;pointer-events:none}
+.drive-state{font-size:12px;color:var(--muted);display:flex;align-items:center;justify-content:center;gap:5px;pointer-events:none}
+.drive-state i{width:7px;height:7px;border-radius:50%;background:#cbd8e8;display:inline-block}
+.drive-state.ok{color:#2e9e68}
+.drive-state.ok i{background:#2fa36b;box-shadow:0 0 0 3px rgba(47,163,107,.15)}
+.drive-state.no{color:#93a4b8}
+.drive-state.no i{background:#b9c6d6}
+.drive-card.off{cursor:not-allowed;opacity:.62;background:#eef3f9;box-shadow:none;
+  filter:grayscale(1);border-color:#dde7f2}
+.drive-card.off:hover{transform:none;border-color:#dde7f2;box-shadow:none}
+.drive-card.off .drive-logo{box-shadow:none;opacity:.75}
+.drive-card.off .drive-name{color:#8a9bb0}
+/* ---- 盘内目录页 ---- */
+.db-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.db-logo{width:40px;height:40px;border-radius:12px;display:flex;align-items:center;justify-content:center;
+  color:#fff;font-size:18px;font-weight:800;flex-shrink:0;box-shadow:0 6px 14px rgba(20,60,120,.2)}
+.db-title{font-size:16px;font-weight:800;color:var(--text)}
+.crumb{display:flex;align-items:center;gap:5px;flex-wrap:wrap;font-size:12.5px;color:var(--muted);
+  margin:14px 0 10px;padding:9px 12px;background:rgba(47,128,237,.05);border:1px solid var(--line);border-radius:10px}
+.crumb a{cursor:pointer;color:var(--accent);font-weight:600}
+.crumb a:hover{text-decoration:underline}
+.crumb b{color:var(--text);font-weight:700}
+.crumb .sep{color:#b9cfe8}
+.db-bar{margin-top:12px;padding:11px 13px;background:rgba(47,128,237,.07);border:1px solid var(--line);border-radius:11px;
+  display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+@media (max-width:860px){
+  body{display:block}
+  .side{width:auto;flex:none;position:static;height:auto;flex-direction:row;align-items:center;
+    gap:10px;padding:12px 14px;border-right:0;border-bottom:1px solid var(--line);flex-wrap:wrap}
+  .side .logo{font-size:16px;margin:0}
+  nav{flex-direction:row;flex-wrap:wrap;gap:6px}
+  nav button{width:auto;padding:8px 11px;font-size:13px}
+  nav button::before{display:none}
+  .side-foot{display:none}
+}
+</style>
+</head>
+<body>
+<aside class="side">
+  <div class="logo"><i></i>多网盘互传</div>
+  <nav>
+    <button class="on" data-pane="drives">我的网盘</button>
+    <button data-pane="transfer">传输列表 <span id="transfer-badge" class="badge" style="display:none"></span></button>
+    <button data-pane="done">历史记录</button>
+    <button data-pane="login">配置登录</button>
+  </nav>
+  <div class="side-foot">本机服务运行中<br><b>127.0.0.1:8028</b></div>
+</aside>
+
+<main class="main">
+<div class="wrap">
+
+  <!-- ============ 我的网盘（主页） ============ -->
+  <section class="pane on" id="pane-drives">
+    <div class="drive-hero">
+      <div>
+        <h2>我的网盘</h2>
+        <p>点一个网盘图标进去，浏览它的目录、勾选要搬运的文件</p>
+      </div>
+      <button class="btn sm ghost" onclick="loadClouds().then(renderDrives)">刷新状态</button>
+    </div>
+    <div class="drive-grid" id="drive-grid"><div class="empty">正在读取网盘列表…</div></div>
+  </section>
+
+  <!-- ============ 盘内目录页 ============ -->
+  <section class="pane" id="pane-browse">
+    <div class="card">
+      <div class="db-head">
+        <button class="btn sm ghost" onclick="switchPane('drives')">← 返回网盘</button>
+        <div class="db-logo" id="b-logo">·</div>
+        <div style="min-width:0">
+          <div class="db-title" id="b-title">…</div>
+          <div class="meta" id="b-sub" style="margin:2px 0 0"></div>
+        </div>
+      </div>
+      <div class="crumb" id="b-crumb"></div>
+      <div class="row" style="gap:6px;flex-wrap:wrap;margin-bottom:10px">
+        <button class="btn sm ghost" onclick="wUp()">上一级</button>
+        <button class="btn sm ghost" onclick="wGo('__root__')">回到根目录</button>
+        <button class="btn sm ghost" onclick="wToggleAll()">全选本页文件</button>
+        <button class="btn sm ghost" onclick="wClearSel()">取消选择</button>
+        <span style="flex:1"></span>
+        <span class="meta" id="b-count" style="margin:0"></span>
+      </div>
+      <div id="w-list" class="scroll" style="max-height:calc(100vh - 400px);min-height:200px">
+        <div class="empty">正在读取目录…</div>
+      </div>
+      <div class="db-bar">
+        <span style="font-size:13px">已选 <b id="w-sel-count">0</b> 个文件，共 <b id="w-sel-size">0 B</b></span>
+        <span style="flex:1"></span>
+        <button class="btn sm" style="color:#d92d20;border-color:#f1b0ad;background:#fff" onclick="wDeleteSel()">删除</button>
+        <button class="btn" onclick="wStart()">传输</button>
+      </div>
+      <select id="w-src-cloud" style="display:none"></select>
+    </div>
+  </section>
+
+  <!-- ============ 登录网盘 ============ -->
+  <section class="pane" id="pane-login">
+    <div class="card" id="auto-refresh-card" style="margin-bottom:12px;display:none">
+      <h3>凭据自动刷新 <span class="meta">后台定期保活，服务端下发新 Cookie / 令牌时自动保存，不用每次手动重抓</span></h3>
+      <p class="hint">Cookie 类（夸克 / 天翼 / 百度）只能靠服务端回传 Set-Cookie 续命，服务端不给就续不上；令牌类（139 / 联通 / 阿里 / 光鸭）按各自刷新接口换新。彻底失效时仍需重新登录，状态里会标明。</p>
+      <div class="row" style="gap:8px;align-items:center;flex-wrap:wrap">
+        <label style="margin:0">刷新间隔</label>
+        <select id="ar-interval" onchange="setAutoRefreshInterval(this.value)" style="max-width:130px">
+          <option value="3">每 3 小时</option>
+          <option value="6" selected>每 6 小时</option>
+          <option value="12">每 12 小时</option>
+          <option value="24">每 24 小时</option>
+        </select>
+        <button class="btn" onclick="runAutoRefresh()">立即刷新</button>
+        <span class="meta" id="ar-last">上次刷新：未运行过</span>
+      </div>
+      <div id="ar-results" style="margin-top:10px"><div class="empty">暂无刷新记录</div></div>
+    </div>
+    <div class="card">
+      <h3>配置登录 <span class="meta">只用哪个填哪个，凭据只保存在本机 data/app.db 里</span></h3>
+      <p class="hint">三种登录方式：① 粘贴凭据（把浏览器里登录后的 Cookie / 令牌整段复制过来）；② 扫码登录（支持的云盘点「扫码登录」，用手机 App 扫码确认）；③ 短信验证码登录（支持的云盘填手机号收验证码）。三种方式保存的是同一份凭据，过期后重新登录即可。</p>
+      <div id="cloud-cards"><div class="empty">正在读取云盘列表…</div></div>
+    </div>
+  </section>
+
+  <!-- ============ 传输列表（主页） ============ -->
+  <section class="pane" id="pane-transfer">
+    <div class="stat-grid">
+      <div class="stat-card act"><div class="stat-label">进行中</div><div class="stat-value" id="st-active">0</div></div>
+      <div class="stat-card ok"><div class="stat-label">已完成</div><div class="stat-value" id="st-done">0</div></div>
+      <div class="stat-card err"><div class="stat-label">失败 / 取消</div><div class="stat-value" id="st-failed">0</div></div>
+      <div class="stat-card spd"><div class="stat-label">当前总速度</div><div class="stat-value" id="st-speed">0 B/s</div></div>
+    </div>
+
+    <div class="card" id="overall-card">
+      <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px">
+        <b style="font-size:14px">总进度</b>
+        <span class="meta" id="overall-text" style="margin:0">-</span>
+      </div>
+      <div class="overall-bar"><div class="overall-fill" id="overall-fill"></div></div>
+      <div class="meta" id="overall-meta" style="margin-top:8px"></div>
+    </div>
+
+    <div class="card">
+      <div class="row" id="job-tabs" style="gap:6px;margin-bottom:10px">
+        <button class="btn sm tab active" data-f="all" onclick="setJobFilter('all', this)">全部</button>
+        <button class="btn sm tab" data-f="active" onclick="setJobFilter('active', this)">进行中</button>
+        <button class="btn sm tab" data-f="done" onclick="setJobFilter('done', this)">已完成</button>
+        <button class="btn sm tab" data-f="failed" onclick="setJobFilter('failed', this)">失败</button>
+        <span style="flex:1"></span>
+        <button class="btn sm ghost" onclick="loadTransfer()">刷新</button>
+        <button class="btn sm ghost" onclick="clearTransfer()">清空已结束</button>
+        <button class="btn sm ghost" onclick="dedupeTransfer()">清理重复</button>
+      </div>
+      <div class="row" style="gap:8px;margin-bottom:10px;padding:8px 10px;background:rgba(255,255,255,.5);border:1px solid var(--line);border-radius:9px">
+        <label style="margin:0;display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12.5px;color:var(--text)">
+          <input type="checkbox" id="tr-all" style="width:auto" onchange="toggleAllTransfer(this.checked)"> 全选进行中
+        </label>
+        <button class="btn sm danger" onclick="cancelSelectedTransfer()">取消任务</button>
+        <span class="meta" id="tr-sel-count" style="margin:0">已选 0 个</span>
+        <span style="flex:1"></span>
+        <span class="meta" id="tr-summary" style="margin:0"></span>
+      </div>
+      <div class="scroll" style="max-height:calc(100vh - 360px)">
+        <div id="tr-list" class="tr-list"><div class="empty">暂无传输任务</div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ 已完成 ============ -->
+  <section class="pane" id="pane-done">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:10px">
+        <h3 style="margin:0">历史记录 <span class="meta" id="done-summary"></span></h3>
+        <div class="row" style="gap:6px">
+          <input id="done-search" placeholder="搜文件名…" style="width:180px" oninput="renderDone()">
+          <button class="btn sm ghost" onclick="loadDone()">刷新</button>
+          <button class="btn sm ghost" onclick="clearDone()">清空记录</button>
+        </div>
+      </div>
+      <div class="scroll" style="max-height:calc(100vh - 250px)">
+        <table>
+          <thead><tr>
+            <th>文件名</th>
+            <th style="width:300px">搬运路线</th>
+          </tr></thead>
+          <tbody id="done-body"><tr><td colspan="2" class="empty">正在读取…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+</div>
+</main>
+<!-- 传输目标选择：第一步选网盘 → 第二步选目录 → 确认 -->
+<div class="modal-mask" id="w-modal" style="display:none">
+  <div class="modal-box">
+    <div class="row" style="justify-content:space-between;align-items:flex-start;margin-bottom:6px">
+      <div>
+        <h3 style="margin:0 0 8px">传输到哪 <span class="meta" id="w-modal-sel"></span></h3>
+        <div class="steps">
+          <span class="sdot on" id="step-dot-1"><i>1</i>选目标网盘</span>
+          <span class="sline"></span>
+          <span class="sdot" id="step-dot-2"><i>2</i>选目录位置</span>
+        </div>
+      </div>
+      <button class="btn sm ghost" onclick="closeWModal()">关闭</button>
+    </div>
+
+    <div id="w-step-1">
+      <div id="w-tgt-icons" class="cloud-icons tgt"></div>
+      <select id="w-tgt-cloud" onchange="wTargetCloudChange()" style="display:none"></select>
+
+    </div>
+
+    <div id="w-step-2" style="display:none">
+      <div id="w-target-picker" style="max-height:52vh;overflow:auto"></div>
+      <input id="w-target-name" placeholder="根目录" readonly style="display:none">
+    </div>
+
+    <div class="row" style="margin-top:16px;justify-content:flex-end;gap:8px">
+      <button class="btn sm ghost" onclick="closeWModal()">取消</button>
+      <button class="btn sm ghost" id="w-back" style="display:none" onclick="wSetStep(1)">← 换个网盘</button>
+      <button class="btn" id="w-confirm" style="display:none" onclick="wConfirm()">确认传输</button>
+    </div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+<script>
+const $ = id => document.getElementById(id);
+
+function toast(msg, ok = true){
+  const t = $("toast");
+  t.textContent = msg;
+  t.className = "toast show " + (ok ? "ok" : "err");
+  clearTimeout(t._h);
+  t._h = setTimeout(() => t.className = "toast", 3200);
+}
+async function api(url, opt = {}){
+  const r = await fetch(url, {headers:{"Content-Type":"application/json"}, ...opt});
+  return await r.json().catch(() => ({ok:false, message:"响应解析失败"}));
+}
+function fmtSize(n){
+  if(!n) return "-";
+  const u = ["B","KB","MB","GB","TB"]; let i = 0, v = n;
+  while(v >= 1024 && i < u.length-1){ v /= 1024; i++; }
+  return v.toFixed(v < 10 && i > 0 ? 1 : 0) + u[i];
+}
+function fmtTime(ts){
+  if(!ts) return "-";
+  const d = new Date(ts * 1000);
+  const p = x => String(x).padStart(2,"0");
+  return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function esc(s){ return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[c]); }
+
+/* ---------- 导航 ---------- */
+document.querySelectorAll("nav button").forEach(b => {
+  b.onclick = () => {
+    document.querySelectorAll("nav button").forEach(x => x.classList.remove("on"));
+    b.classList.add("on");
+    document.querySelectorAll(".pane").forEach(p => p.classList.remove("on"));
+    $("pane-" + b.dataset.pane).classList.add("on");
+    if(b.dataset.pane === "transfer") loadTransfer();
+    if(b.dataset.pane === "login") loadClouds();
+    if(b.dataset.pane === "logs") loadLogs();
+  };
+});
+
+/* ---------- 云盘凭据 ---------- */
+let _clouds = [];
+async function loadClouds(){
+  const j = await api("/api/clouds");
+  _clouds = j.clouds || [];
+  const box = $("cloud-cards");
+  box.innerHTML = "";
+  for(const c of _clouds){
+    const cfg = await api("/api/cloud/" + c.key + "/config");
+    const cc = cfg.config || {};
+    const div = document.createElement("div");
+    div.className = "cloud-block";
+    div.innerHTML =
+      `<h4>${esc(cc.name)} <span class="tag ${cc.logged_in ? "ok" : "err"}">${cc.logged_in ? "已登录" : "未登录"}</span></h4>` +
+      `<p class="hint">${esc(cc.note || "")}</p>` +
+      (cc.fields || []).map(f =>
+        `<label>${esc(f.label)}</label>` +
+        (f.is_secret
+          ? `<textarea id="cf-${c.key}-${f.key}" placeholder="${esc(f.placeholder)}" style="min-height:56px">${esc(f.preview || "")}</textarea>`
+          : `<input id="cf-${c.key}-${f.key}" placeholder="${esc(f.placeholder)}" value="${esc(f.preview || "")}">`)
+      ).join("") +
+      `<div class="row" style="margin-top:10px;gap:8px;flex-wrap:wrap">
+        <button class="btn" onclick="saveCloud('${c.key}')">保存</button>
+        <button class="btn ghost" onclick="checkCloud('${c.key}')">自检</button>
+        <button class="btn ghost" onclick="clearCloud('${c.key}')">清除凭据</button>
+      </div>
+      <div id="ccheck-${c.key}" style="margin-top:10px;display:none"></div>` +
+      loginSections(cc);
+    box.appendChild(div);
+  }
+  renderDrives();
+  loadAutoRefresh();
+}
+/* ---------- 凭据自动刷新 ---------- */
+async function loadAutoRefresh(){
+  const j = await api("/api/auto-refresh/status");
+  if(!j.ok) return;
+  const sel = $("ar-interval");
+  if(sel && ["3","6","12","24"].indexOf(String(j.interval_hours)) >= 0)
+    sel.value = String(j.interval_hours);
+  const last = $("ar-last");
+  if(last) last.textContent = "上次刷新：" + (j.last_run ? String(j.last_run).replace("T", " ") : "未运行过") + (j.running ? "（正在刷新…）" : "");
+  const box = $("ar-results");
+  if(!box) return;
+  const res = j.results || {};
+  const keys = Object.keys(res);
+  if(!keys.length){ box.innerHTML = '<div class="empty">暂无刷新记录</div>'; return; }
+  const nameOf = k => { const c = (_clouds || []).find(x => x.key === k); return c ? c.name : k; };
+  box.innerHTML = keys.map(k => {
+    const r = res[k] || {};
+    let tag, cls;
+    if(r.ok === null || r.ok === undefined){ tag = "未配置"; cls = ""; }
+    else if(r.ok){ tag = r.changed ? "已换新" : "正常"; cls = "ok"; }
+    else { tag = "失败"; cls = "err"; }
+    return `<div class="row" style="gap:8px;align-items:center;padding:4px 0;border-top:1px dashed var(--line)">`
+      + `<b style="font-size:13px;min-width:90px">${esc(nameOf(k))}</b>`
+      + `<span class="tag ${cls}">${tag}</span>`
+      + `<span class="meta" style="flex:1">${esc(r.message || "")}</span>`
+      + `<span class="meta">${esc(String(r.at || "").replace("T", " "))}</span></div>`;
+  }).join("");
+}
+async function runAutoRefresh(){
+  const j = await api("/api/auto-refresh/run", {method:"POST", body:"{}"});
+  toast(j.message || (j.ok ? "已启动" : "启动失败"), !!j.ok);
+  setTimeout(loadAutoRefresh, 3000);
+  setTimeout(loadAutoRefresh, 20000);
+}
+async function setAutoRefreshInterval(v){
+  const j = await api("/api/auto-refresh/run", {method:"POST", body:JSON.stringify({interval: parseInt(v, 10) || 6})});
+  if(j.ok){ toast("刷新间隔已保存为每 " + (j.interval_hours || v) + " 小时"); }
+  else { toast("保存失败：" + (j.message || ""), false); }
+  loadAutoRefresh();
+}
+/* ---------- 扫码 / 短信登录区（按云盘能力渲染） ---------- */
+function loginSections(cc){
+  const lg = cc.login || {};
+  let h = '<div style="margin-top:12px;border-top:1px dashed var(--line);padding-top:10px">';
+  if(lg.qr){
+    h += `<div>
+      <div class="row" style="gap:8px">
+        <button class="btn sm" onclick="startQr('${cc.key}')">扫码登录</button>
+        <span class="meta" id="qr-status-${cc.key}"></span>
+      </div>
+      <div id="qr-box-${cc.key}" style="margin-top:10px;display:none;text-align:center">
+        <div id="qr-img-${cc.key}" style="display:inline-block;background:#fff;padding:8px;border:1px solid var(--line);border-radius:10px"></div>
+        <div class="row" style="justify-content:center;margin-top:8px">
+          <button class="btn sm ghost" onclick="startQr('${cc.key}')">刷新二维码</button>
+          <button class="btn sm ghost" onclick="stopQr('${cc.key}')">取消</button>
+        </div>
+      </div>
+    </div>`;
+  } else {
+    h += `<p class="hint" style="margin:8px 0 0">该盘暂无扫码登录：${esc(lg.qr_note || "暂不支持")}</p>`;
+  }
+  if(lg.sms){
+    h += `<div style="margin-top:10px">
+      <div class="row" style="gap:6px">
+        <input id="sms-phone-${cc.key}" placeholder="手机号（11 位）" style="flex:1;max-width:200px">
+        <button class="btn sm" onclick="sendSms('${cc.key}')">发送验证码</button>
+        <span class="meta" id="sms-status-${cc.key}"></span>
+      </div>
+      <div id="sms-captcha-${cc.key}" style="display:none;margin-top:8px">
+        <div class="row" style="gap:6px">
+          <img id="sms-captcha-img-${cc.key}" style="height:46px;border:1px solid var(--line);border-radius:6px;cursor:pointer" onclick="refreshSmsCaptcha('${cc.key}')" title="点一下换一张">
+          <input id="sms-captcha-text-${cc.key}" placeholder="图形验证码" style="max-width:140px">
+        </div>
+      </div>
+      <div id="sms-code-${cc.key}" style="display:none;margin-top:8px">
+        <div class="row" style="gap:6px">
+          <input id="sms-code-text-${cc.key}" placeholder="短信验证码" style="max-width:160px">
+          <button class="btn sm" onclick="verifySms('${cc.key}')">验证登录</button>
+        </div>
+      </div>
+    </div>`;
+  } else {
+    h += `<p class="hint" style="margin:8px 0 0">暂无验证码登录：${esc(lg.sms_note || "暂不支持")}</p>`;
+  }
+  return h + "</div>";
+}
+let _qrTimers = {}, _qrSessions = {}, _qrStop = {}, _smsSessions = {};
+let _qrCtl = {}, _qrWake = {};
+function _qrWakeUp(key){ if(_qrWake[key]){ const f = _qrWake[key]; _qrWake[key] = null; f(); } }
+// 回到前台立即重轮询：扫码时用户切到 App，工具页进后台会被节流/挂起，
+// 确认事件（尤其百度 unicast 一次性推送）可能在暂停期间错过。切回前台时
+// 只唤醒 1 秒延迟、绝不 abort 在途 fetch：后端 unicast 长轮询是独立的
+// 服务端连接，前端 abort 拦不住它——后端照样收到确认走完换 Cookie 回
+// confirmed，但响应已无人接收；且后端 poll_lock 仍被该轮持有，紧接着的
+// 新轮询拿不到锁回 waiting，等锁释放后再开新 unicast，面对已确认过的
+// 通道只回 errno=1，确认事件就这样丢了。
+document.addEventListener("visibilitychange", () => {
+  if(document.hidden) return;
+  for(const key in _qrSessions){
+    if(_qrStop[key]) continue;
+    _qrWakeUp(key);
+  }
+});
+async function startQr(key){
+  stopQr(key);
+  const st = $("qr-status-" + key), box = $("qr-box-" + key), img = $("qr-img-" + key);
+  if(!st || !box || !img) return;
+  st.textContent = "正在取二维码…";
+  box.style.display = "";
+  img.innerHTML = '<div class="empty">正在取二维码…</div>';
+  const j = await api("/api/cloud/" + key + "/qr/start", {method:"POST", body:"{}"});
+  if(!j.ok){ st.textContent = "✗ " + (j.message || "取二维码失败"); img.innerHTML = ""; return; }
+  _qrSessions[key] = j.session;
+  if(j.qr_kind === "content" && j.qr_svg){ img.innerHTML = j.qr_svg; }
+  else if(j.qr_kind === "image" && j.qr_image){
+    img.innerHTML = `<img src="/api/cloud/${key}/qr/image?session=${j.session}" style="display:block;max-width:220px;margin:0 auto">`;
+  }
+  else if(j.qr_image_url){ img.innerHTML = `<img src="${esc(j.qr_image_url)}" style="display:block;max-width:220px;margin:0 auto">`; }
+  else { st.textContent = "✗ 二维码获取失败"; img.innerHTML = ""; return; }
+  st.textContent = "请用手机 App 扫码（" + (j.expires_in || 180) + " 秒内有效）";
+  const deadline = Date.now() + (j.expires_in || 180) * 1000;
+  _qrStop[key] = false;
+  // 顺序轮询：一次只发一个长轮询，等它回来再发下一个。之前是每 2 秒发一个、
+  // 每次要 40 秒才回，几十个轮询同时挂在同一个会话上，确认事件会被抢走/丢掉。
+  (async () => {
+    while(!_qrStop[key]){
+      const st2 = $("qr-status-" + key);
+      if(!st2){ stopQr(key); return; }
+      if(Date.now() > deadline){ stopQr(key); st2.textContent = "二维码已过期，点「刷新二维码」重新获取"; return; }
+      let r;
+      try{
+        const ctl = new AbortController();
+        _qrCtl[key] = ctl;
+        const to = setTimeout(() => ctl.abort(), 60000);
+        const resp = await fetch("/api/cloud/" + key + "/qr/poll", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({session:_qrSessions[key]}), signal: ctl.signal});
+        clearTimeout(to);
+        _qrCtl[key] = null;
+        r = await resp.json().catch(() => ({status:"waiting", message:"响应解析失败，继续等待"}));
+      }catch(e){
+        _qrCtl[key] = null;
+        await new Promise(res => { _qrWake[key] = res; setTimeout(() => { if(_qrWake[key] === res){ _qrWake[key] = null; } res(); }, 1000); });
+        continue;
+      }
+      if(r.status === "confirmed"){ stopQr(key); st2.textContent = "✓ " + (r.message || "登录成功"); toast("扫码登录成功", true); loadClouds(); return; }
+      if(r.status === "expired"){ stopQr(key); st2.textContent = "二维码已过期，点「刷新二维码」重新获取"; return; }
+      if(r.status === "canceled"){ stopQr(key); st2.textContent = "✗ " + (r.message || "已取消登录"); return; }
+      if(r.status === "failed"){ stopQr(key); st2.textContent = "✗ " + (r.message || "扫码失败"); return; }
+      if(r.status === "scanned"){ st2.textContent = "已扫码，请在手机上确认"; }
+      else { st2.textContent = r.message || "等待扫码…"; }
+      await new Promise(res => { _qrWake[key] = res; setTimeout(() => { if(_qrWake[key] === res){ _qrWake[key] = null; } res(); }, 1000); });
+    }
+  })();
+}
+function stopQr(key){
+  _qrStop[key] = true;
+  if(_qrTimers[key]){ clearInterval(_qrTimers[key]); delete _qrTimers[key]; }
+}
+async function sendSms(key){
+  const phoneEl = $("sms-phone-" + key);
+  let phone = (phoneEl ? phoneEl.value : "").trim();
+  // 容错：去掉空格、横杠和 +86/86 前缀
+  phone = phone.replace(/[\s\-]/g, "");
+  if(phone.startsWith("+86")) phone = phone.slice(3);
+  else if(phone.startsWith("86") && phone.length === 13) phone = phone.slice(2);
+  if(phoneEl) phoneEl.value = phone;
+  if(!phone){ toast("请先填手机号", false); return; }
+  const st = $("sms-status-" + key);
+  if(st) st.textContent = "正在处理…";
+  let sid = _smsSessions[key];
+  if(!sid){
+    const j = await api("/api/cloud/" + key + "/sms/start", {method:"POST", body:JSON.stringify({phone})});
+    if(!j.ok){ if(st) st.textContent = "✗ " + (j.message || "初始化失败"); return; }
+    sid = j.session; _smsSessions[key] = sid;
+    if(j.sent){ if(st) st.textContent = "✓ " + (j.message || "验证码已发送"); $("sms-code-" + key).style.display = ""; return; }
+  }
+  const captchaEl = $("sms-captcha-text-" + key);
+  const captcha = captchaEl ? captchaEl.value.trim() : "";
+  const r = await api("/api/cloud/" + key + "/sms/send", {method:"POST", body:JSON.stringify({session:sid, phone, captcha})});
+  if(r.needs_captcha){
+    // 图形验证码填错时后端会返回具体原因（r.message），不要盖掉；
+    // 换一张新图并清空输入，避免对着同一张旧图反复填错。
+    if(st) st.textContent = r.message || "该手机号发码前需要先填图形验证码";
+    $("sms-captcha-" + key).style.display = "";
+    $("sms-captcha-img-" + key).src = "/api/cloud/" + key + "/sms/captcha?session=" + sid + "&refresh=1&t=" + Date.now();
+    const capEl = $("sms-captcha-text-" + key);
+    if(capEl) capEl.value = "";
+    return;
+  }
+  if(!r.ok){ if(st) st.textContent = "✗ " + (r.message || "发送失败"); return; }
+  if(st) st.textContent = "✓ " + (r.message || "验证码已发送");
+  $("sms-code-" + key).style.display = "";
+}
+function refreshSmsCaptcha(key){
+  const sid = _smsSessions[key]; if(!sid) return;
+  $("sms-captcha-img-" + key).src = "/api/cloud/" + key + "/sms/captcha?session=" + sid + "&refresh=1&t=" + Date.now();
+}
+async function verifySms(key){
+  const sid = _smsSessions[key];
+  if(!sid){ toast("请先点「发送验证码」", false); return; }
+  const codeEl = $("sms-code-text-" + key);
+  const code = codeEl ? codeEl.value.trim() : "";
+  if(!code){ toast("请先输入短信验证码", false); return; }
+  const captchaEl = $("sms-captcha-text-" + key);
+  const captcha = captchaEl ? captchaEl.value.trim() : "";
+  const st = $("sms-status-" + key);
+  if(st) st.textContent = "正在验证…";
+  const r = await api("/api/cloud/" + key + "/sms/verify", {method:"POST", body:JSON.stringify({session:sid, code, captcha})});
+  if(r.ok){ if(st) st.textContent = "✓ " + (r.message || "登录成功"); delete _smsSessions[key]; toast("短信登录成功", true); loadClouds(); return; }
+  if(st) st.textContent = "✗ " + (r.message || "验证失败");
+}
+async function saveCloud(key){
+  const cfg = await api("/api/cloud/" + key + "/config");
+  const body = {};
+  for(const f of ((cfg.config || {}).fields || [])){
+    const el = $("cf-" + key + "-" + f.key);
+    if(el) body[f.key] = el.value.trim();
+  }
+  const j = await api("/api/cloud/" + key + "/config", {method:"POST", body:JSON.stringify(body)});
+  toast(j.ok ? "凭据已保存" : (j.message || "保存失败"), j.ok);
+  if(j.ok) loadClouds();
+}
+async function checkCloud(key){
+  const box = $("ccheck-" + key);
+  box.style.display = "";
+  box.innerHTML = '<div class="empty">正在自检…</div>';
+  const j = await api("/api/cloud/" + key + "/check", {method:"POST"});
+  box.innerHTML = `<div style="padding:8px 0;color:${j.ok ? "var(--ok)" : "var(--danger)"}">
+    ${j.ok ? "✓" : "✗"} ${esc(j.message || "")}</div>`;
+}
+async function clearCloud(key){
+  if(!confirm("确定清除该云盘凭据？")) return;
+  await api("/api/cloud/" + key + "/logout", {method:"POST"});
+  toast("已清除凭据", true);
+  loadClouds();
+}
+
+/* ---------- 新建搬运向导 ---------- */
+let _w = {cur:{id:"",name:"根目录"}, stack:[], target:{id:"",name:"根目录"}, sel:new Map(), page:[]};
+function switchPane(name){
+  document.querySelectorAll("nav button").forEach(x => x.classList.toggle("on", x.dataset.pane === name));
+  document.querySelectorAll(".pane").forEach(p => p.classList.remove("on"));
+  const el = $("pane-" + name); if(el) el.classList.add("on");
+  if(name === "drives") renderDrives();
+  if(name === "transfer") loadTransfer();
+  if(name === "done") loadDone();
+  if(name === "login") loadClouds();
+}
+const CLOUD_META = {
+  quark:["夸","#4a90e2"], mobile139:["移","#1fa855"], wopan:["联","#d6455e"],
+  tianyi189:["翼","#2f80ed"], baidu:["百","#3b6fe0"], aliyun:["阿","#ef6a3d"], guangya:["鸭","#d99115"]
+};
+function cloudChip(c, selected, pickFn){
+  const m = CLOUD_META[c.key] || [(c.name || "?").slice(0,1), "#2f80ed"];
+  const off = !!c.disabled;
+  const tip = off ? (c.name + " 未登录，请先在「配置登录」里填好凭据") : c.name;
+  const act = off ? "disabled" : `onclick="${pickFn}('${c.key}')"`;
+  return `<button type="button" class="cloud-chip ${selected ? "on" : ""} ${off ? "off" : ""}" ${act} title="${esc(tip)}">
+    <span class="cloud-ic" style="background:${m[1]}">${m[0]}</span>
+    <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(c.name)}</span>
+    <span class="dot ${c.logged_in ? "ok" : ""}"></span>
+  </button>`;
+}
+function wRenderCloudIcons(){
+  const box = $("w-src-icons"), sel = $("w-src-cloud");
+  if(!box || !sel) return;
+  box.innerHTML = _clouds.map(c => cloudChip(c, c.key === sel.value, "wPickCloud")).join("");
+}
+function wPickCloud(key){
+  const sel = $("w-src-cloud"); sel.value = key;
+  wCloudChange();
+}
+function wRenderTgtIcons(){
+  const box = $("w-tgt-icons"), sel = $("w-tgt-cloud");
+  if(!box || !sel) return;
+  const src = ($("w-src-cloud") || {}).value || "";
+  const usable = _clouds.filter(c => c.logged_in && c.key !== src);
+  box.innerHTML = _clouds.map(c => cloudChip(
+    {key:c.key, name:c.name, logged_in:c.logged_in, disabled:!c.logged_in || c.key === src},
+    c.key === sel.value, "wPickTgtCloud"
+  )).join("");
+  let tipEl = $("w-tgt-tip");
+  if(!tipEl){
+    tipEl = document.createElement("p");
+    tipEl.id = "w-tgt-tip"; tipEl.className = "hint"; tipEl.style.marginTop = "12px";
+    box.parentNode.appendChild(tipEl);
+  }
+  tipEl.innerHTML = usable.length
+    ? "点一个网盘图标，接着选它里面的目录"
+    : '还没有可用的目标网盘（灰色的都没登录）。先去 <a onclick="closeWModal();switchPane(&#39;login&#39;)" style="cursor:pointer;font-weight:700">配置登录</a> 里登录至少一个别的网盘。';
+}
+function wPickTgtCloud(key){
+  const sel = $("w-tgt-cloud"); if(!sel) return;
+  sel.value = key;
+  wRenderTgtIcons();
+  _w.target = {id:"", name:"根目录"};
+  _tgtStack = [];
+  const tn = $("w-target-name"); if(tn) tn.value = "";
+  setTimeout(() => { wSetStep(2); wTgtGo("__root__"); }, 200);
+}
+function wCloudsInit(){
+  const opts = _clouds.map(c => `<option value="${c.key}">${esc(c.name)}</option>`).join("");
+  const sc = $("w-src-cloud"), tc = $("w-tgt-cloud");
+  if(!sc) return;
+  if(!sc.options.length) sc.innerHTML = opts;
+  if(!tc.options.length) tc.innerHTML = opts;
+  if(sc.value === tc.value){
+    const alt = _clouds.find(c => c.key !== sc.value);
+    if(alt) tc.value = alt.key;
+  }
+}
+function wCloudChange(){
+  wCloudsInit();
+  wRenderCloudIcons();
+  _w.sel.clear(); _w.stack = []; wRenderSel();
+  wGo("__root__");
+}
+function wTargetCloudChange(){
+  wCloudsInit();
+  wRenderTgtIcons();
+  _w.target = {id:"", name:"根目录"};
+  _tgtStack = [];
+  const tn = $("w-target-name"); if(tn) tn.value = "";
+}
+async function wGo(fid, name){
+  const id = fid === "__root__" ? "" : fid;
+  if(fid === "__root__"){ _w.stack = []; }
+  _w.cur = {id, name: name || "根目录"};
+  wRenderCrumb();
+  const list = $("w-list");
+  list.innerHTML = '<div class="empty">正在读取目录…</div>';
+  let j;
+  try { j = await api("/api/cloud/" + $("w-src-cloud").value + "/list?fid=" + encodeURIComponent(id)); }
+  catch(e){ list.innerHTML = `<div class="empty">读取失败：${esc(e.message || e)}</div>`; return; }
+  if(!j.ok){
+    list.innerHTML = `<div class="empty">${esc(j.message)}<br><button class="btn sm" style="margin-top:10px" onclick="switchPane('login')">去登录网盘</button></div>`;
+    return;
+  }
+  _w.page = j.items || [];
+  wRenderPage();
+}
+function wRenderPage(){
+  const items = _w.page || [];
+  const dirs = items.filter(x => x.is_dir), files = items.filter(x => !x.is_dir);
+  const list = $("w-list");
+  const cnt = $("b-count");
+  if(cnt) cnt.textContent = `${dirs.length} 个文件夹 · ${files.length} 个文件`;
+  if(!dirs.length && !files.length){ list.innerHTML = '<div class="empty">这个目录是空的</div>'; return; }
+  let html = "";
+  html += dirs.map(d => `<div class="w-row">
+      <span style="flex:1;cursor:pointer;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" onclick="wEnter('${esc(d.id)}','${esc(d.name)}')">📁 ${esc(d.name)}</span>
+      <span class="meta" style="margin:0">文件夹</span></div>`).join("");
+  html += files.map(f => {
+    const on = _w.sel.has(f.id);
+    return `<div class="w-row ${on ? "on" : ""}">
+      <input type="checkbox" style="width:auto" ${on ? "checked" : ""} onchange="wToggle('${esc(f.id)}','${esc(f.name)}',${Number(f.size) || 0})">
+      <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">📄 ${esc(f.name)}</span>
+      <span class="meta" style="margin:0">${fmtSize(f.size)}</span></div>`;
+  }).join("");
+  list.innerHTML = html || '<div class="empty">这个目录是空的</div>';
+}
+function wEnter(id, name){ if(_w.cur.id) _w.stack.push(_w.cur); wGo(id, name); }
+function wUp(){
+  const prev = _w.stack.pop();
+  if(prev) wGo(prev.id, prev.name); else wGo("__root__");
+}
+/* ---- 网盘大图标主页 ---- */
+const CLOUD_GRAD = {
+  quark:["linear-gradient(135deg,#6aa9ff,#2f80ed)"],
+  mobile139:["linear-gradient(135deg,#4fd18b,#1fa855)"],
+  wopan:["linear-gradient(135deg,#f0758c,#d6455e)"],
+  tianyi189:["linear-gradient(135deg,#5aa8f0,#2f80ed)"],
+  baidu:["linear-gradient(135deg,#6f9bff,#3b6fe0)"],
+  aliyun:["linear-gradient(135deg,#ffa06a,#ef6a3d)"],
+  guangya:["linear-gradient(135deg,#f5c451,#d99115)"]
+};
+function driveMeta(key, name){
+  const m = CLOUD_META[key];
+  const g = CLOUD_GRAD[key];
+  return {
+    letter: m ? m[0] : (name || "?").slice(0, 1),
+    bg: g ? g[0] : "linear-gradient(135deg,#7fb0f0,#2f80ed)"
+  };
+}
+function renderDrives(){
+  const box = $("drive-grid");
+  if(!box) return;
+  if(!_clouds.length){ box.innerHTML = '<div class="empty">正在读取网盘列表…</div>'; return; }
+  box.innerHTML = _clouds.map(c => {
+    const m = driveMeta(c.key, c.name);
+    const ok = !!c.logged_in;
+    const tip = ok ? `进入 ${c.name}` : `${c.name} 未登录，请先在「配置登录」里登录`;
+    const act = ok ? `onclick="openDrive('${c.key}')" role="button" tabindex="0" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();openDrive('${c.key}')}"` : `aria-disabled="true"`;
+    return `<div class="drive-card ${ok ? "" : "off"}" ${act} title="${esc(tip)}">
+      <div class="drive-logo" style="background:${m.bg}">${esc(m.letter)}</div>
+      <div class="drive-name">${esc(c.name)}</div>
+      <div class="drive-state ${ok ? "ok" : "no"}"><i></i>${ok ? "已登录" : "未登录"}</div>
+    </div>`;
+  }).join("");
+}
+function openDrive(key){
+  const sel = $("w-src-cloud"); if(sel) sel.value = key;
+  const c = _clouds.find(x => x.key === key) || {key, name: key};
+  const m = driveMeta(key, c.name);
+  const lg = $("b-logo"); if(lg) lg.textContent = m.letter;
+  if(lg) lg.style.background = m.bg;
+  const tt = $("b-title"); if(tt) tt.textContent = c.name;
+  const sb = $("b-sub");
+  if(sb) sb.innerHTML = c.logged_in ? '<span style="color:#2e9e68">● 已登录</span>' : '<span style="color:#d9822b">● 未登录</span>';
+  _w.sel.clear(); _w.stack = []; _w.page = [];
+  _w.cur = {id:"", name:"根目录"};
+  wRenderSel();
+  switchPane("browse");
+  wGo("__root__");
+}
+function wRenderCrumb(){
+  const el = $("b-crumb"); if(!el) return;
+  const sel = $("w-src-cloud");
+  const c = _clouds.find(x => x.key === (sel ? sel.value : "")) || {};
+  let html = `<a onclick="wGo('__root__')">${esc(c.name || "根目录")}</a>`;
+  _w.stack.forEach((p, i) => {
+    html += `<span class="sep">/</span><a onclick="wCrumb(${i})">${esc(p.name)}</a>`;
+  });
+  if(_w.cur.id) html += `<span class="sep">/</span><b>${esc(_w.cur.name)}</b>`;
+  el.innerHTML = html;
+}
+function wCrumb(i){
+  const p = _w.stack[i];
+  if(!p) return;
+  const keep = _w.stack.slice(0, i);
+  wGo(p.id, p.name);
+  _w.stack = keep;
+  wRenderCrumb();
+}
+function wToggle(id, name, size){
+  if(_w.sel.has(id)) _w.sel.delete(id); else _w.sel.set(id, {name, size});
+  wRenderSel(); wRenderPage();
+}
+function wToggleAll(){
+  const files = (_w.page || []).filter(x => !x.is_dir);
+  if(!files.length) return;
+  const allOn = files.every(f => _w.sel.has(f.id));
+  files.forEach(f => { if(allOn) _w.sel.delete(f.id); else _w.sel.set(f.id, {name:f.name, size:f.size || 0}); });
+  wRenderSel(); wRenderPage();
+}
+function wClearSel(){ _w.sel.clear(); wRenderSel(); wRenderPage(); }
+async function wDeleteSel(){
+  if(!_w.sel.size) return toast("请先勾选要删除的文件", false);
+  const names = [..._w.sel.values()].map(v => v.name);
+  const shown = names.slice(0, 5).join("、") + (names.length > 5 ? ` 等 ${names.length} 个` : "");
+  if(!confirm(`确定要从 ${($("w-src-cloud").selectedOptions[0] || {}).textContent || "当前网盘"} 删除这 ${names.length} 个文件吗？\n${shown}\n删除后进回收站（各盘回收站规则不同），请谨慎。`)) return;
+  const ids = [..._w.sel.keys()];
+  const key = $("w-src-cloud").value;
+  let j;
+  try { j = await api("/api/cloud/" + key + "/delete", {method:"POST", body: JSON.stringify({ids})}); }
+  catch(e){ return toast("删除请求失败：" + (e.message || e), false); }
+  if(!j.ok) return toast("删除失败：" + (j.message || "未知错误"), false);
+  const failMsg = (j.failed || []).length ? `，${j.failed.length} 个失败` : "";
+  toast(`已删除 ${j.deleted} 个文件${failMsg}`, !(j.failed || []).length);
+  _w.sel.clear(); wRenderSel();
+  wGo(_w.dir && _w.dir.id !== undefined ? _w.dir.id : "__root__");
+}
+function wRenderSel(){
+  let sz = 0; _w.sel.forEach(v => sz += v.size || 0);
+  const c = $("w-sel-count"), s = $("w-sel-size");
+  if(c) c.textContent = _w.sel.size;
+  if(s) s.textContent = fmtSize(sz);
+}
+function wStart(){
+  if(!_w.sel.size) return toast("请先在源盘目录里勾选要搬运的文件", false);
+  wCloudsInit();
+  const sc = $("w-src-cloud").value, tc = $("w-tgt-cloud");
+  if(tc.value === sc){ const alt = _clouds.find(c => c.key !== sc); if(alt) tc.value = alt.key; }
+  let sz = 0; _w.sel.forEach(v => sz += v.size || 0);
+  $("w-modal-sel").textContent = `· 已选 ${_w.sel.size} 个文件，共 ${fmtSize(sz)}`;
+  _w.target = {id:"", name:"根目录"};
+  _tgtStack = [];
+  wRenderTgtIcons();
+  wSetStep(1);
+  $("w-modal").style.display = "flex";
+}
+function wSetStep(n){
+  const b1 = $("w-step-1"), b2 = $("w-step-2");
+  if(b1) b1.style.display = n === 1 ? "" : "none";
+  if(b2) b2.style.display = n === 2 ? "" : "none";
+  const d1 = $("step-dot-1"), d2 = $("step-dot-2");
+  if(d1) d1.classList.toggle("on", n >= 1);
+  if(d2) d2.classList.toggle("on", n >= 2);
+  const bk = $("w-back"), cf = $("w-confirm");
+  if(bk) bk.style.display = n === 2 ? "" : "none";
+  if(cf) cf.style.display = n === 2 ? "" : "none";
+}
+/* 第二步：目标目录浏览器 */
+let _tgtStack = [];
+async function wTgtGo(fid, name){
+  const id = fid === "__root__" ? "" : fid;
+  if(fid === "__root__") _tgtStack = [];
+  _w.target = {id, name: name || "根目录"};
+  const box = $("w-target-picker");
+  if(!box) return;
+  box.innerHTML = '<div class="empty">正在读取目录…</div>';
+  let j;
+  try { j = await api("/api/cloud/" + $("w-tgt-cloud").value + "/dirs?fid=" + encodeURIComponent(id)); }
+  catch(e){ box.innerHTML = `<div class="empty">读取失败：${esc(e.message || e)}</div>`; return; }
+  if(!j.ok){ box.innerHTML = `<div class="empty">${esc(j.message)}</div>`; return; }
+  const dirs = j.dirs || [];
+  const tc = _clouds.find(c => c.key === $("w-tgt-cloud").value) || {};
+  const segs = _tgtStack.map(p => p.name).concat(_w.target.id ? [_w.target.name] : []);
+  let path = `<b>${esc(tc.name || "")}</b>`;
+  segs.forEach(x => { path += `<span class="sep">/</span><span>${esc(x)}</span>`; });
+  if(!segs.length) path += `<span class="sep">/</span><span>根目录</span>`;
+  let html = `<div class="crumb" style="margin:0 0 10px">
+      ${path}<span style="flex:1"></span>
+      <a onclick="wTgtUp()">上一级</a><a onclick="wTgtGo('__root__')">根目录</a>
+    </div>`;
+  html += dirs.length
+    ? dirs.map(d => `<div class="w-row">
+        <span style="flex:1;cursor:pointer;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" onclick="wTgtEnter('${esc(d.id)}','${esc(d.name)}')">📁 ${esc(d.name)}</span>
+        <button class="btn sm ghost" onclick="event.stopPropagation();wTgtPick('${esc(d.id)}','${esc(d.name)}')">选它</button>
+      </div>`).join("")
+    : '<div class="empty">这个目录没有子文件夹，直接点「确认传输」就行</div>';
+  box.innerHTML = html;
+}
+function wTgtEnter(id, name){ if(_w.target.id) _tgtStack.push(_w.target); wTgtGo(id, name); }
+function wTgtUp(){ const p = _tgtStack.pop(); if(p) wTgtGo(p.id, p.name); else wTgtGo("__root__"); }
+function wTgtPick(id, name){
+  _w.target = {id, name: name || ""};
+  const tn = $("w-target-name"); if(tn) tn.value = _w.target.name;
+  toast(`目标目录：${_w.target.name}`, true);
+  wTgtGo(id, name);
+}
+function closeWModal(){ const m = $("w-modal"); if(m) m.style.display = "none"; wSetStep(1); }
+async function wConfirm(){
+  const sc = $("w-src-cloud").value, tc = $("w-tgt-cloud").value;
+  if(sc === tc) return toast("源和目标不能是同一个云盘", false);
+  const target = _w.target.id || "";
+  const del = false;  // “传完删除源文件”已取消，传输后一律保留源文件
+  const items = [..._w.sel.entries()];
+  let ok = 0, fail = 0;
+  for(const [fid, v] of items){
+    const r = await api("/api/transfer/submit", {method:"POST", body: JSON.stringify({
+      src_cloud: sc, fid, name: v.name, size: v.size, tgt_cloud: tc,
+      target, delete_after: del, rel_dir: ""})});
+    if(r.ok) ok++; else fail++;
+  }
+  toast(`已提交 ${ok} 个任务${fail ? `，失败 ${fail} 个` : ""}`, ok > 0);
+  if(ok > 0){
+    closeWModal();
+    _w.sel.clear(); wRenderSel(); wRenderPage();
+    setTimeout(() => { switchPane("transfer"); loadTransfer(); }, 350);
+  }
+}
+/* ---------- 传输列表 ---------- */
+let _trTimer = null;
+let _jobFilter = "all";
+let _lastJobs = [];
+const STAGE_TEXT = {
+  pending:["排队中","tag-gray"], hashing:["校验中","tag-orange"],
+  create:["提交云端","tag-blue"], uploading:["进行中","tag-blue"],
+  put:["上传中","tag-blue"], complete:["合并分片","tag-blue"],
+  done:["已完成","tag-green"], fast:["秒传","tag-green"],
+  paused:["已暂停","tag-orange"],
+  failed:["失败","tag-red"], cancelled:["已取消","tag-gray"],
+};
+function fmtSpeed(bps){
+  if(!bps || bps <= 0) return "-";
+  if(bps >= 1024*1024) return (bps/1024/1024).toFixed(1) + " MB/s";
+  if(bps >= 1024) return (bps/1024).toFixed(0) + " KB/s";
+  return bps.toFixed(0) + " B/s";
+}
+function fmtEta(sec){
+  if(!sec || sec <= 0) return "";
+  if(sec >= 3600) return Math.floor(sec/3600) + "h" + Math.floor(sec%3600/60) + "m";
+  if(sec >= 60) return Math.floor(sec/60) + "m" + (sec%60) + "s";
+  return sec + "s";
+}
+function setJobFilter(f, btn){
+  _jobFilter = f;
+  const box = btn ? btn.parentElement : document;
+  box.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
+  if(btn) btn.classList.add("active");
+  renderTransfer(_lastJobs);
+}
+const ACTIVE_STATES = ["pending","hashing","uploading","create","put","complete","paused"];
+function renderTransfer(jobs){
+  _lastJobs = jobs || [];
+  const actJobs = jobs.filter(j => ACTIVE_STATES.includes(j.state));
+  const active = actJobs.length;
+  const done = jobs.filter(j => ["done","fast"].includes(j.state)).length;
+  const failed = jobs.filter(j => ["failed","cancelled"].includes(j.state)).length;
+  const badge = $("transfer-badge");
+  if(badge){ if(active > 0){ badge.textContent = active; badge.style.display = ""; } else badge.style.display = "none"; }
+
+  const setTxt = (id, v) => { const el = $(id); if(el) el.textContent = v; };
+  const totalSpeed = actJobs.reduce((s,j) => s + (j.speed || 0), 0);
+  setTxt("st-active", active);
+  setTxt("st-done", done);
+  setTxt("st-failed", failed);
+  setTxt("st-speed", totalSpeed > 0 ? fmtSpeed(totalSpeed) : "0 B/s");
+
+  // 总进度：按进行中任务的已传/总量汇总
+  const totalBytes = actJobs.reduce((s,j) => s + (j.size || 0), 0);
+  const sentBytes  = actJobs.reduce((s,j) => s + (j.sent || 0), 0);
+  const overallPct = totalBytes > 0 ? Math.min(100, sentBytes / totalBytes * 100) : 0;
+  const fill = $("overall-fill"); if(fill) fill.style.width = overallPct.toFixed(1) + "%";
+  setTxt("overall-text", active ? overallPct.toFixed(1) + "%" : (jobs.length ? "空闲" : "-"));
+  const overallMeta = $("overall-meta");
+  if(overallMeta){
+    if(active){
+      const eta = totalSpeed > 0 ? Math.round((totalBytes - sentBytes) / totalSpeed) : 0;
+      overallMeta.textContent = `${active} 个任务进行中 · ${fmtSize(sentBytes)} / ${fmtSize(totalBytes)}` + (eta > 0 ? ` · 预计剩余 ${fmtEta(eta)}` : "");
+    } else {
+      overallMeta.textContent = jobs.length ? `共 ${jobs.length} 个任务，当前没有进行中的传输` : "还没有传输任务，去「我的网盘」点一个网盘，勾选文件后点「传输」";
+    }
+  }
+  setTxt("tr-summary", `共 ${jobs.length} · 进行中 ${active} · 已完成 ${done} · 失败 ${failed}`);
+
+  let list = jobs;
+  if(_jobFilter === "active") list = actJobs;
+  if(_jobFilter === "done")   list = jobs.filter(j => ["done","fast"].includes(j.state));
+  if(_jobFilter === "failed") list = jobs.filter(j => ["failed","cancelled"].includes(j.state));
+
+  const box = $("tr-list");
+  if(!box) return;
+  const prevChecked = new Set([...box.querySelectorAll(".tr-cb:checked")].map(c => c.dataset.id));
+  if(!jobs.length || !list.length){
+    box.innerHTML = `<div class="empty">${jobs.length ? "该分类下没有任务" : "暂无传输任务"}</div>`;
+    syncTransferSel();
+    return;
+  }
+  box.innerHTML = list.map(j => {
+    const [txt, cls] = STAGE_TEXT[j.state] || [j.state, "tag-gray"];
+    const isActive = ACTIVE_STATES.includes(j.state);
+    const isFail = j.state === "failed";
+    const isDone = j.state === "done" || j.state === "fast";
+    const isPaused = j.state === "paused";
+    const pct = Math.max(0, Math.min(100, j.percent || 0));
+    const fillCls = isDone ? " done" : (isFail ? " fail" : (isPaused ? " paused" : ""));
+    const ops = isActive
+      ? (isPaused
+          ? `<button class="btn sm ghost" onclick="resumeJob('${esc(j.id)}')">继续</button>`
+          : `<button class="btn sm ghost" onclick="pauseJob('${esc(j.id)}')">暂停</button>`)
+      : (isFail ? `<button class="btn sm ghost" onclick="retryJob('${esc(j.id)}')">重试</button>` : "");
+    const stats = [];
+    if(isActive){
+      if(j.speed) stats.push(`<span>${fmtSpeed(j.speed)}</span>`);
+      if(j.eta) stats.push(`<span>剩余 ${fmtEta(j.eta)}</span>`);
+      stats.push(`<span>${fmtSize(j.sent || 0)} / ${fmtSize(j.size || 0)}</span>`);
+    } else if(isDone){
+      stats.push(`<span>${fmtSize(j.size || 0)}</span>`);
+    } else if(j.size){
+      stats.push(`<span>${fmtSize(j.size)}</span>`);
+    }
+    if(j.message) stats.push(`<span style="color:${isFail ? "#d6455e" : "var(--muted)"}">${esc(j.message)}</span>`);
+    return `<div class="tr-item ${isPaused ? "paused" : (isActive ? "active" : (isFail ? "fail" : ""))}">
+      ${isActive ? `<input type="checkbox" class="tr-cb" data-id="${esc(j.id)}" onchange="syncTransferSel()">` : `<span style="width:13px;flex-shrink:0"></span>`}
+      <i class="tr-icon">${docIcon(17)}</i>
+      <div class="tr-main">
+        <div class="tr-name" title="${esc(j.name)}">${esc(j.name)}</div>
+        <div class="tr-route">${cloudBadge(j.src_cloud, j.src_cloud_name, "sm")}<span class="ra">→</span>${cloudBadge(j.tgt_cloud, j.tgt_cloud_name, "sm")}</div>
+        <div class="tr-progrow">
+          <div class="tr-bar"><div class="tr-fill${fillCls}" style="width:${isDone ? 100 : pct}%"></div></div>
+          <span class="tr-pct${fillCls}">${isDone ? 100 : pct}%</span>
+        </div>
+        ${stats.length ? `<div class="tr-stats">${stats.join("")}</div>` : ""}
+      </div>
+      <div class="tr-side">
+        <span class="${cls}">${txt}</span>
+        ${ops}
+      </div>
+    </div>`;
+  }).join("");
+  box.querySelectorAll(".tr-cb").forEach(c => { if(prevChecked.has(c.dataset.id)) c.checked = true; });
+  syncTransferSel();
+}
+function syncTransferSel(){
+  const cbs = [...document.querySelectorAll(".tr-cb")];
+  const checked = cbs.filter(c => c.checked).length;
+  const cnt = $("tr-sel-count"); if(cnt) cnt.textContent = `已选 ${checked} 个`;
+  for(const id of ["tr-all"]){
+    const el = $(id); if(!el) continue;
+    el.checked = cbs.length > 0 && checked === cbs.length;
+    el.indeterminate = checked > 0 && checked < cbs.length;
+  }
+}
+function toggleAllTransfer(on){
+  document.querySelectorAll(".tr-cb").forEach(c => c.checked = on);
+  syncTransferSel();
+}
+async function cancelSelectedTransfer(){
+  const ids = [...document.querySelectorAll(".tr-cb:checked")].map(c => c.dataset.id);
+  if(!ids.length) return toast("请先勾选要取消的任务", false);
+  if(!confirm(`确定取消选中的 ${ids.length} 个进行中的任务？`)) return;
+  const j = await api("/api/transfer/cancel-batch", {method:"POST", body: JSON.stringify({ids})});
+  toast(j.ok ? `已取消 ${j.cancelled} 个任务` : (j.message || "取消失败"), j.ok);
+  loadTransfer();
+}
+async function loadTransfer(){
+  const j = await api("/api/transfer/list");
+  if(!j.ok) return;
+  renderTransfer(j.jobs || []);
+  if(_trTimer){ clearInterval(_trTimer); _trTimer = null; }
+  if((j.active || 0) > 0){
+    _trTimer = setInterval(async () => {
+      const r = await api("/api/transfer/list");
+      if(!r.ok) return;
+      renderTransfer(r.jobs || []);
+      if(!r.active){ clearInterval(_trTimer); _trTimer = null; }
+    }, 800);
+  }
+}
+async function cancelJob(id){
+  const j = await api("/api/transfer/cancel", {method:"POST", body: JSON.stringify({id})});
+  toast(j.ok ? "已取消" : (j.message || "取消失败"), j.ok);
+  loadTransfer();
+}
+async function pauseJob(id){
+  const j = await api("/api/transfer/pause", {method:"POST", body: JSON.stringify({id})});
+  toast(j.ok && j.paused ? "已暂停，进度保留，点「继续」接着传" : (j.message || "暂停失败"), j.ok && j.paused);
+  loadTransfer();
+}
+async function resumeJob(id){
+  const j = await api("/api/transfer/resume", {method:"POST", body: JSON.stringify({id})});
+  toast(j.ok && j.resumed ? "继续传输…" : (j.message || "继续失败"), j.ok && j.resumed);
+  loadTransfer();
+}
+async function retryJob(id){
+  const j = await api("/api/transfer/retry", {method:"POST", body: JSON.stringify({id})});
+  toast(j.ok ? "已重新加入传输" : (j.message || "重试失败"), j.ok);
+  loadTransfer();
+}
+/* ---------- 已完成 ---------- */
+let _doneJobs = [];
+async function loadDone(){
+  const j = await api("/api/transfer/list");
+  if(!j || !j.ok) return;
+  _doneJobs = (j.jobs || []).filter(x => ["done", "fast"].includes(x.state))
+    .sort((a, b) => (b.finished_at || 0) - (a.finished_at || 0));
+  renderDone();
+}
+function docIcon(sz){
+  const s = sz || 14;
+  return `<svg viewBox="0 0 24 24" width="${s}" height="${s}" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>`;
+}
+function cloudBadge(key, name, cls){
+  const m = CLOUD_META[key] || [(name || "?").slice(0, 1), "#2f80ed"];
+  const g = (CLOUD_GRAD[key] || [])[0] || `linear-gradient(135deg,#7fb0f0,${m[1]})`;
+  return `<span class="rc ${cls || ""}"><i style="background:${g}">${esc(m[0])}</i>${esc(name || key || "未知")}</span>`;
+}
+function renderDone(){
+  const body = $("done-body"); if(!body) return;
+  const kw = (($("done-search") || {}).value || "").trim().toLowerCase();
+  const list = kw ? _doneJobs.filter(j => (j.name || "").toLowerCase().includes(kw)) : _doneJobs;
+  const sum = $("done-summary");
+  if(sum){
+    const total = _doneJobs.reduce((a, b) => a + (b.size || 0), 0);
+    sum.textContent = `共 ${_doneJobs.length} 个 · ${fmtSize(total)}`;
+  }
+  if(!list.length){
+    body.innerHTML = `<tr><td colspan="2" class="empty">${_doneJobs.length ? "没有匹配的文件" : "还没有完成的传输"}</td></tr>`;
+    return;
+  }
+  body.innerHTML = list.map(j => `<tr>
+    <td><div class="nm"><span class="nm-ic">${docIcon(14)}</span><span class="nm-t" title="${esc(j.name)}">${esc(j.name)}</span></div></td>
+    <td><div class="route">${cloudBadge(j.src_cloud, j.src_cloud_name)}<span class="ra">→</span>${cloudBadge(j.tgt_cloud, j.tgt_cloud_name)}</div></td>
+  </tr>`).join("");
+}
+async function clearDone(){
+  if(!_doneJobs.length) return toast("没有可清空的记录", false);
+  await api("/api/transfer/clear", {method: "POST", body: "{}"});
+  toast("已清空完成记录", true);
+  loadDone();
+}
+
+async function clearTransfer(){
+  await api("/api/transfer/clear", {method:"POST", body: "{}"});
+  loadTransfer();
+}
+async function dedupeTransfer(){
+  const r = await api("/api/transfer/dedupe", {method:"POST", body: "{}"});
+  toast(r.message || "已处理");
+  loadTransfer();
+}
+
+/* ---------- 日志 ---------- */
+async function loadLogs(){
+  const logs = await api("/api/logs?limit=200");
+  if(!logs.length){ $("log-body").innerHTML = '<div class="empty">暂无日志</div>'; return; }
+  $("log-body").innerHTML = logs.map(l => {
+    const d = new Date(l.ts * 1000);
+    const p = x => String(x).padStart(2,"0");
+    return `<div class="logline ${l.level}"><time>${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}</time><span>${esc(l.message)}</span></div>`;
+  }).join("");
+}
+async function clearLogs(){ await api("/api/logs", {method:"DELETE"}); loadLogs(); }
+
+/* ---------- 初始化 ---------- */
+(async function init(){
+  try { const j0 = await api("/api/clouds"); _clouds = j0.clouds || []; } catch(e){}
+  renderDrives();
+  await loadClouds();
+  wCloudsInit();
+  setTimeout(() => loadTransfer(), 300);
+  const h = location.hash.replace("#", "");
+  if(h && $("pane-" + h)) switchPane(h);
+})();
+</script>
+</body>
+</html>

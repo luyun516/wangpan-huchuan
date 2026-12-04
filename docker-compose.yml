@@ -1,0 +1,38 @@
+# 七盘互搬 —— Docker Compose（139cas 同款常驻服务）
+#
+# 用法：
+#   1. 把整个文件夹放到 NAS 上：/vol1/1000/容器（系统）/quark2wopan-multicloud/
+#   2. cd 到文件夹，./部署.sh（或 docker compose up -d --build）
+#   3. 打开 http://NAS的IP:8028
+#
+# 注意：./data 必须挂到宿主机，否则容器重建后登录凭据和搬运记录会丢。
+
+name: cloud-sync
+
+services:
+  multicloud:
+    build: .
+    container_name: cloud-sync
+    restart: unless-stopped
+    ports:
+      - "8028:8028"
+    volumes:
+      # 登录凭据 + 搬运记录（务必持久化）
+      - ./data:/data
+      # 139cas 配置只读挂载：139 令牌与 139cas 共用同一份，续期只由 139cas
+      # 做；本工具自动刷新时从这里同步新令牌，绝不主动调续期接口。
+    environment:
+      - TRIM_PKGVAR=/data
+      - TRIM_SERVICE_PORT=8028
+      - TZ=Asia/Shanghai
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import os,urllib.request;urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('TRIM_SERVICE_PORT','8028')+'/health')\""]
+      interval: 60s
+      timeout: 10s
+      start_period: 15s
+      retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
