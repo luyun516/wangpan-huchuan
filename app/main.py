@@ -27,12 +27,27 @@
   /                           管理界面
 """
 
+import ctypes
 import json
 import os
 import sys
 import threading
 import time
 from datetime import datetime
+
+
+def _trim_memory():
+    """把 Python 攥着不还的内存还给系统（glibc malloc_trim）。
+
+    传大文件时 Python 会从系统要一大块内存，用完只在内部标记空闲、
+    不还给 OS，进程 RSS 一直卡在高位下不去。传完调一次 malloc_trim，
+    让 glibc 把空闲的堆内存还回去，不用重启容器内存就能掉下来。
+    非 Linux / 调不到时静默跳过。
+    """
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
 
 # 内置依赖目录：不依赖系统 pip，保证开箱即用
 _VENDOR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor")
@@ -1144,6 +1159,7 @@ def _run_transfer_job(job, src_client, tgt_client, fid, size,
         job.finished_at = job.finished_at or int(time.time())
         sem.release()
         _save_jobs()
+        _trim_memory()
 
 
 # ---------------------------------------------------------------------------
