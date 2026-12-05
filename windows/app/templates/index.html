@@ -233,6 +233,13 @@ code{background:var(--panel-2);padding:2px 6px;border-radius:5px;font-size:12px}
 .drive-card.off:hover{transform:none;border-color:#dde7f2;box-shadow:none}
 .drive-card.off .drive-logo{box-shadow:none;opacity:.75}
 .drive-card.off .drive-name{color:#8a9bb0}
+/* ---- 卡片下分享直传输入条（点「搬运」= 该盘为目标，源盘按链接域名识别） ---- */
+.share-bar{display:flex;gap:6px;margin-top:12px}
+.share-bar input{flex:1;min-width:0;border:1px solid var(--line);border-radius:9px;padding:7px 8px;font-size:12px;background:#fff;color:var(--text);outline:none}
+.share-bar input:focus{border-color:#7fb0f0;box-shadow:0 0 0 3px rgba(47,128,237,.15)}
+.share-bar input:disabled{background:#f2f6fb}
+.share-bar button{flex-shrink:0;border:0;border-radius:9px;padding:7px 11px;font-size:12px;font-weight:700;color:#fff;background:linear-gradient(135deg,#6aa9ff,#2f80ed);cursor:pointer}
+.share-bar button:disabled{opacity:.6;cursor:not-allowed}
 /* ---- 盘内目录页 ---- */
 .db-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .db-logo{width:40px;height:40px;border-radius:12px;display:flex;align-items:center;justify-content:center;
@@ -917,12 +924,43 @@ function renderDrives(){
     const ok = !!c.logged_in;
     const tip = ok ? `进入 ${c.name}` : `${c.name} 未登录，请先在「配置登录」里登录`;
     const act = ok ? `onclick="openDrive('${c.key}')" role="button" tabindex="0" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();openDrive('${c.key}')}"` : `aria-disabled="true"`;
+    // 分享直传输入条：只在已登录的卡片上出现；点卡片仍是进盘浏览（老行为不动），
+    // 点「搬运」才提交——这张卡就是目标盘，源盘按链接域名识别。
+    const shareBar = ok ? `<div class="share-bar" onclick="event.stopPropagation()">
+      <input type="text" placeholder="粘贴分享链接，搬到这个盘" autocomplete="off" spellcheck="false"
+        onclick="event.stopPropagation()"
+        onkeydown="event.stopPropagation();if(event.key==='Enter'){event.preventDefault();shareSubmit('${c.key}',this)}">
+      <button type="button" onclick="event.stopPropagation();shareSubmit('${c.key}',this.previousElementSibling)">搬运</button>
+    </div>` : "";
     return `<div class="drive-card ${ok ? "" : "off"}" ${act} title="${esc(tip)}">
       <div class="drive-logo" style="background:${m.bg}">${esc(m.letter)}</div>
       <div class="drive-name">${esc(c.name)}</div>
       <div class="drive-state ${ok ? "ok" : "no"}"><i></i>${ok ? "已登录" : "未登录"}</div>
+      ${shareBar}
     </div>`;
   }).join("");
+}
+/* ---- 分享直传：把分享链接里的文件直接搬到指定目标盘 ---- */
+async function shareSubmit(tgtKey, inputEl){
+  const url = (inputEl.value || "").trim();
+  if(!url) return toast("请先粘贴分享链接", false);
+  const btn = inputEl.nextElementSibling;
+  inputEl.disabled = true; if(btn) btn.disabled = true;
+  try{
+    const j = await api("/api/transfer/share_submit", {method:"POST",
+      body: JSON.stringify({share_url: url, tgt_cloud: tgtKey, target: "", delete_after: false})});
+    if(!j.ok) return toast("提交失败：" + (j.message || "未知错误"), false);
+    const c = _clouds.find(x => x.key === tgtKey) || {name: tgtKey};
+    const sk = j.skipped_count || 0;
+    if((j.count || 0) === 0 && sk > 0){
+      toast(`这 ${sk} 个文件已在${c.name}里（同名同大小），不用重传`, true);
+    }else{
+      toast(`已提交 ${j.count} 个文件搬运到${c.name}${sk ? `，跳过 ${sk} 个已存在` : ""}`, true);
+    }
+    inputEl.value = "";
+    loadTransfer();
+  }catch(e){ toast("提交失败：" + (e.message || e), false); }
+  finally{ inputEl.disabled = false; if(btn) btn.disabled = false; }
 }
 function openDrive(key){
   const sel = $("w-src-cloud"); if(sel) sel.value = key;

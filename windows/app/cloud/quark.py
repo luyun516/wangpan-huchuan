@@ -63,6 +63,15 @@ class QuarkAuthExpired(QuarkError):
     """CK 失效 / 未登录。"""
 
 
+class QuarkShareNoSaveUnsupported(QuarkError):
+    """该分享不支持「免转存」直传：服务端要求先转存到自己网盘再取链。
+
+    免转存取链（把 pwd_id/stoken/share_fid_token 直接交给 /file/download）
+    对大多数分享有效，但个别分享类型服务端仍强制先转存；此时只能走老路
+    （转存 → 下载 → 删临时文件），需要占用自己网盘空间。
+    """
+
+
 def _friendly(code: int, message: str) -> str:
     msg = (message or "").strip()
     low = msg.lower()
@@ -395,6 +404,53 @@ class QuarkClient:
         url = (data[0] or {}).get("download_url") or ""
         if not url:
             raise QuarkError("夸克返回的下载直链为空（非会员大文件可能被限速拦截）")
+        headers = {
+            "Cookie": self._download_cookie(),
+            "Referer": REFERER + "/",
+            "User-Agent": UA,
+        }
+        return url, headers
+
+    def share_download_url(self, fid, share_fid_token, pwd_id, stoken):
+        """免转存取分享文件直链。返回 (url, headers)。
+
+        不把分享文件转存到自己网盘，直接把分享凭证（pwd_id / stoken /
+        share_fid_token）交给 /file/download 换直链——与自己网盘文件取链
+        是同一个端点、同一套 CDN 校验（UA + Referer + Cookie 三件套）。
+        依据：YunX（CYQawa/YunX，AGPL）getShareDownloadLinkWithoutSave，
+        及 yenkj/quarkapi 的 getDownloadUrl(fid, shareIdToken)。
+
+        注意：个别分享类型服务端仍要求先转存再取链，此时接口报错，
+        这里转成 QuarkShareNoSaveUnsupported，调用方不要静默改走转存
+        （那会占用用户网盘空间），而应明确告诉用户这个分享只能先转存。
+        网络超时/连不上仍按 QuarkError 原样上抛（可重试）。
+        """
+        body = {
+            "fids": [fid],
+            "fids_token": [share_fid_token or ""],
+            "pwd_id": pwd_id,
+            "stoken": stoken,
+            "speedup_session": "",
+            "token": "",
+        }
+        try:
+            data = self.request("/file/download", "POST", body=body)
+        except QuarkAuthExpired:
+            raise
+        except QuarkError as e:
+            msg = str(e)
+            if "无法连接" in msg or "超时" in msg:
+                raise
+            raise QuarkShareNoSaveUnsupported(
+                "该夸克分享不支持免转存直传（服务端要求先转存到自己网盘再下载，"
+                "需要占用网盘空间）：" + msg)
+        if not isinstance(data, list) or not data:
+            raise QuarkShareNoSaveUnsupported(
+                "该夸克分享不支持免转存直传（服务端未返回直链，可能要求先转存）")
+        url = (data[0] or {}).get("download_url") or ""
+        if not url:
+            raise QuarkShareNoSaveUnsupported(
+                "该夸克分享不支持免转存直传（服务端未返回直链，可能要求先转存）")
         headers = {
             "Cookie": self._download_cookie(),
             "Referer": REFERER + "/",
@@ -1066,6 +1122,54 @@ class QuarkClient:
         if progress:
             progress(size, size)
         return {"fid": fid, "fast": False}
+
+
+class QuarkShareClient:
+    """夸克分享源适配器：把「分享里的一个文件」伪装成普通源客户端。
+
+    UrlStreamSource 只要求源客户端提供 download_url(fid) 与
+    open_range(url, headers, offset, length)，这里用分享凭证（pwd_id /
+    stoken / share_fid_token）实现 download_url，open_range 直接委托给
+    底层 QuarkClient。于是分享文件可以像自己网盘里的文件一样被
+    UrlStreamSource 流式读取、边下边传，全程不调 save_share、不写用户
+    网盘一字节。
+
+    stoken 是短效凭证：取链失败时自动用 pwd_id + passcode 换一个新的
+    再试一次（长任务跑几个小时、stoken 中途过期也能自己续上）。
+    """
+
+    def __init__(self, client, pwd_id, stoken, fid_token_map, passcode=""):
+        self._client = client
+        self.pwd_id = pwd_id
+        self.stoken = stoken
+        self._tokens = dict(fid_token_map or {})
+        self.passcode = passcode or ""
+
+    def refresh_stoken(self):
+        """用 pwd_id + 提取码换新的 stoken（过期后调用）。"""
+        self.stoken = self._client.share_token(self.pwd_id, self.passcode)
+        return self.stoken
+
+    def download_url(self, fid):
+        token = self._tokens.get(str(fid)) or ""
+        try:
+            return self._client.share_download_url(
+                fid, token, self.pwd_id, self.stoken)
+        except QuarkAuthExpired:
+            raise
+        except QuarkShareNoSaveUnsupported:
+            raise
+        except QuarkError:
+            # 可能是 stoken 中途过期：换一个新的再试一次；还不行就原错上抛
+            try:
+                self.refresh_stoken()
+            except Exception:
+                raise
+            return self._client.share_download_url(
+                fid, token, self.pwd_id, self.stoken)
+
+    def open_range(self, url, headers, offset, length, timeout=120):
+        return self._client.open_range(url, headers, offset, length, timeout)
 
 
 # ---------------------------------------------------------------------------

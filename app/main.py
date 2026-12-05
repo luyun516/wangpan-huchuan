@@ -34,6 +34,7 @@ import sys
 import threading
 import time
 from datetime import datetime
+from urllib.parse import urlparse
 
 
 def _trim_memory():
@@ -754,7 +755,7 @@ class UploadJob:
                  path: str = "", remote_name: str = "", kind: str = "transfer",
                  src_cloud: str = "", tgt_cloud: str = "", src_fid: str = "",
                  target_id: str = "", delete_after: bool = True,
-                 rel_dir: str = ""):
+                 rel_dir: str = "", share: dict = None):
         self.id = f"{int(time.time() * 1000)}-{next(_job_seq)}"
         self.kind = kind
         self.name = name
@@ -780,6 +781,13 @@ class UploadJob:
         self.target_id = target_id
         self.delete_after = bool(delete_after)
         self.rel_dir = rel_dir
+        # 分享直传任务的源信息：
+        #   {pwd_id, passcode, stoken, fid_token, share_url}
+        #   有它表示源是分享链接（不是自己盘里的文件）：不删源、不记 moved，
+        #   重试/重启恢复时凭 pwd_id + passcode 重新换 stoken（取链时
+        #   QuarkShareClient 会在过期时自动重换）。
+        # 普通搬运任务为 None。
+        self.share = dict(share) if isinstance(share, dict) else None
 
     def update(self, sent: int, total: int, stage: str = ""):
         if total:
@@ -843,6 +851,9 @@ class UploadJob:
             "src_cloud_name": cloud_name(self.src_cloud),
             "tgt_cloud_name": cloud_name(self.tgt_cloud),
             "paused": bool(self.paused),
+            # 分享直传标记（不含提取码，只给前端展示用）
+            "share": bool(self.share),
+            "share_url": (self.share or {}).get("share_url") or "",
         }
 
     def to_store(self):
@@ -851,7 +862,8 @@ class UploadJob:
                   "attempts": self.attempts, "src_fid": self.src_fid,
                   "target_id": self.target_id,
                   "delete_after": self.delete_after,
-                  "rel_dir": self.rel_dir})
+                  "rel_dir": self.rel_dir,
+                  "share": self.share})
         return d
 
     @classmethod
@@ -861,7 +873,8 @@ class UploadJob:
                 d.get("remote_name") or "", d.get("kind") or "transfer",
                 d.get("src_cloud") or "", d.get("tgt_cloud") or "",
                 d.get("src_fid") or "", d.get("target_id") or "",
-                d.get("delete_after", True), d.get("rel_dir") or "")
+                d.get("delete_after", True), d.get("rel_dir") or "",
+                d.get("share") if isinstance(d.get("share"), dict) else None)
         j.id = d.get("id") or j.id
         j.sent = int(d.get("sent") or 0)
         j.state = d.get("state") or "pending"
@@ -878,6 +891,61 @@ _job_lock = threading.Lock()
 _upload_sem = threading.Semaphore(3)
 _upload_sem_n = 3
 _upload_sem_lock = threading.Lock()
+
+# ---------------------------------------------------------------------------
+# 分享直传：源云盘分享链接 → 目标云盘（不经过源盘中转）
+#
+# 原理：分享链接里的文件不用先转存到自己网盘，直接拿分享凭证
+# （pwd_id / stoken / share_fid_token）向源盘换下载直链，边下边传到
+# 目标盘，数据只过内存。这样源盘空间再小也不卡脖子（用户夸克只有 10GB，
+# 4K 剧一部 150GB+，先转存根本存不下）。全程不调 save_share、不写源盘。
+#
+# 支持情况（2026-12-05）：
+#   quark  ✅ 已实现（免转存取链，见 QuarkClient.share_download_url；
+#          个别分享服务端仍强制先转存，会明确报错，不静默转存）
+#   其余盘（baidu / aliyun / pan115 / pan123 / tianyi189）❌ 未实现：
+#   各盘客户端里根本没有分享接口（无分享 token/列表/取链方法），每盘的
+#   分享协议都要单独调研 + 真机验证，不能凭空编一个。先接夸克，其他盘
+#   用到时再逐盘加，不要谎称支持。
+# ---------------------------------------------------------------------------
+# 已实现分享直传的源盘（其余的 detect 得出来，但提交时会明确拒绝）
+SHARE_SUPPORTED = ("quark",)
+SHARE_UNSUPPORTED = {
+    "baidu": "百度分享直传未实现：客户端没有分享接口（无分享 token/列表/取链方法），需单独调研百度分享协议并真机验证",
+    "aliyun": "阿里分享直传未实现：客户端没有分享接口（无分享 token/列表/取链方法），需单独调研阿里分享协议并真机验证",
+    "pan115": "115 分享直传未实现：客户端没有分享接口（无分享 token/列表/取链方法），需单独调研 115 分享协议并真机验证",
+    "pan123": "123 分享直传未实现：客户端没有分享接口（无分享 token/列表/取链方法），需单独调研 123 分享协议并真机验证",
+    "tianyi189": "189 分享直传未实现：客户端没有分享接口（无分享 token/列表/取链方法），需单独调研 189 分享协议并真机验证",
+    "mobile139": "139 分享请走 139cas 入库链，不走互传直传",
+    "wopan": "联通云盘一般作目标盘，不作分享源",
+    "guangya": "光鸭盘已满，只作源不作目标；分享直传未实现",
+}
+
+
+def detect_share_cloud(share_url):
+    """从分享链接域名识别来源云盘。返回 CLOUDS 里的 key，未知返回 None。"""
+    try:
+        host = (urlparse(share_url or "").netloc or "").lower()
+    except Exception:
+        return None
+    host = host.split(":")[0]
+    if host.endswith("quark.cn"):
+        return "quark"
+    if host.endswith("baidu.com"):
+        return "baidu"
+    if host.endswith("aliyundrive.com") or host.endswith("alipan.com"):
+        return "aliyun"
+    if host.endswith("115.com"):
+        return "pan115"
+    if host.endswith("123pan.com") or host.endswith("123pan.cn"):
+        return "pan123"
+    if host.endswith("189.cn"):
+        return "tianyi189"
+    if host.endswith("139.com"):
+        return "mobile139"
+    if host.endswith("wo.cn"):
+        return "wopan"
+    return None
 
 
 def _acquire_upload_slot():
@@ -995,21 +1063,51 @@ def resume_session_key(tgt_cloud, parent_id, name, size):
 
 
 def submit_transfer_job(src_cloud, fid, name, size, tgt_cloud, target="",
-                        delete_after=True, rel_dir=""):
-    """提交一个「源云盘文件 → 目标云盘」搬运任务。"""
+                        delete_after=True, rel_dir="", share=None):
+    """提交一个「源云盘文件 → 目标云盘」搬运任务。
+
+    share: 分享直传上下文 {pwd_id, passcode, stoken, fid_token,
+        share_url}。有它时源是分享链接里的文件：源客户端换成
+        QuarkShareClient（免转存取链，不写源盘），强制不删源
+        （分享里的东西删不掉也不该删）。
+    """
     if src_cloud not in CLOUDS or tgt_cloud not in CLOUDS:
         raise ValueError(f"不支持的云盘组合：{src_cloud} → {tgt_cloud}")
     if src_cloud == tgt_cloud:
         raise ValueError("源和目标不能是同一个云盘")
     size = int(size)
-    src_client = make_client(src_cloud, store)
+    share = dict(share) if isinstance(share, dict) and share else None
+    if share:
+        if src_cloud not in SHARE_SUPPORTED:
+            raise ValueError(SHARE_UNSUPPORTED.get(
+                src_cloud, f"该网盘暂不支持分享直传：{src_cloud}"))
+        # 分享直传强制不删源
+        delete_after = False
+        base_client = make_client(src_cloud, store)
+        if src_cloud == "quark":
+            from .cloud.quark import QuarkShareClient
+            src_client = QuarkShareClient(
+                base_client, share.get("pwd_id") or "",
+                share.get("stoken") or "",
+                {str(fid): share.get("fid_token") or ""},
+                passcode=share.get("passcode") or "")
+        else:  # pragma: no cover - 其他盘接上后再补分支
+            raise ValueError(f"该网盘暂不支持分享直传：{src_cloud}")
+    else:
+        src_client = make_client(src_cloud, store)
     tgt_client = make_client(tgt_cloud, store)
     with _job_lock:
         for j in _upload_jobs.values():
             if j.kind == "transfer" and j.src_cloud == src_cloud \
                     and j.src_fid == fid and j.tgt_cloud == tgt_cloud \
                     and j.target_id == (target or "") \
+                    and getattr(j, "rel_dir", "") == (rel_dir or "") \
                     and j.state in ACTIVE_STATES and not j.cancelled:
+                # 分享任务还要比对分享 pwd_id：不同分享里可能有同名同 fid 的文件
+                if share:
+                    old_share = getattr(j, "share", None) or {}
+                    if old_share.get("pwd_id") != share.get("pwd_id"):
+                        continue
                 return j
     tgt_name = ""
     try:
@@ -1019,8 +1117,11 @@ def submit_transfer_job(src_cloud, fid, name, size, tgt_cloud, target="",
     job = UploadJob(name, size, tgt_name, kind="transfer",
                     src_cloud=src_cloud, tgt_cloud=tgt_cloud, src_fid=fid,
                     target_id=target or "", delete_after=delete_after,
-                    rel_dir=rel_dir or "")
-    job.path = f"{src_cloud}:{fid}"
+                    rel_dir=rel_dir or "", share=share)
+    if share:
+        job.path = f"{src_cloud}_share:{share.get('pwd_id') or ''}:{fid}"
+    else:
+        job.path = f"{src_cloud}:{fid}"
     job.remote_folder = tgt_name
     with _job_lock:
         _upload_jobs[job.id] = job
@@ -1030,6 +1131,139 @@ def submit_transfer_job(src_cloud, fid, name, size, tgt_cloud, target="",
                            target or "", bool(delete_after), rel_dir or ""),
                      daemon=True).start()
     return job
+
+
+def _target_file_size(tgt_client, parent_id, fid, name):
+    """目标盘里某文件的实际大小（字节）。
+
+    先按上传返回的 fid 找，找不到再按文件名找。目标列表读不到时返回
+    None（核对不通过、不定罪，上层按成功处理并记一条警告）。
+    """
+    try:
+        items = tgt_client.list_all(parent_id) or []
+    except Exception:
+        return None
+    for it in items:
+        if str(it.get("id") or it.get("fid") or "") == str(fid):
+            try:
+                return int(it.get("size") or 0)
+            except (TypeError, ValueError):
+                return None
+    for it in items:
+        if (it.get("name") or "") == name and not it.get("is_dir"):
+            try:
+                return int(it.get("size") or 0)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _delete_target_file(tgt_client, fid):
+    """删目标盘上的文件（尽力而为：删不掉也不抛错，上层已按失败处理）。"""
+    try:
+        if hasattr(tgt_client, "delete_file"):
+            tgt_client.delete_file(fid)
+        elif hasattr(tgt_client, "delete"):
+            tgt_client.delete(fid)
+        elif hasattr(tgt_client, "delete_files"):
+            tgt_client.delete_files(file_ids=[fid])
+    except Exception:
+        pass
+
+
+def _skip_check_target(tgt_client, tgt_cloud, target, files):
+    """分享提交前：查目标盘里已存在的文件（同名且同大小才算已存在）。
+
+    files=[{name, size, rel_dir}]。返回 (to_transfer, skipped)，
+    skipped=[{name, size, rel_dir}]。目标目录读不到时当作空，不拦截。
+    """
+    parent = target or root_id(tgt_cloud)
+    dirs = {}
+    for f in files:
+        dirs.setdefault(f.get("rel_dir") or "", None)
+    existing = {}
+    for rel in dirs:
+        try:
+            pid = (tgt_client.ensure_dir(rel, parent) or parent) if rel else parent
+            items = tgt_client.list_all(pid) or []
+            existing[rel] = {(it.get("name") or "", int(it.get("size") or 0))
+                             for it in items if not it.get("is_dir")}
+        except Exception:
+            existing[rel] = set()
+    to_transfer, skipped = [], []
+    for f in files:
+        key = (f.get("name") or "", int(f.get("size") or 0))
+        if key in existing.get(f.get("rel_dir") or "", set()):
+            skipped.append(f)
+        else:
+            to_transfer.append(f)
+    return to_transfer, skipped
+
+
+def _submit_quark_share(share_url, passcode, tgt_cloud, target):
+    """夸克分享直传：解析分享 → 递归列文件 → 每文件一个搬运任务。
+
+    预检：先换 stoken 再列文件，分享已死在这里就直接报错、零个任务
+    提交，不会建出空任务。列出的每个文件各一个任务：一集传坏了只影响
+    它自己，其他集继续跑，坏的那集可单独重试。
+    """
+    from .cloud.quark import QuarkClient, QuarkAuthExpired, QuarkError
+    client = make_client("quark", store)
+    pwd_id, url_passcode = QuarkClient.parse_share_pwd_id(share_url)
+    code = (passcode or "") or url_passcode
+    try:
+        stoken = client.share_token(pwd_id, code)
+    except QuarkAuthExpired:
+        raise
+    except QuarkError as e:
+        # 分享已取消/失效/提取码错误 → 预检失败，零任务提交
+        raise ValueError(f"分享已取消或失效：{e}")
+    files = client.share_detail_recursive(pwd_id, stoken)
+    files = [f for f in files
+             if int(f.get("size") or 0) > 0 and str(f.get("fid") or "")]
+    if not files:
+        raise ValueError("该夸克分享里没有找到文件（分享可能已失效或为空）")
+    # 分享死了可续命：目标盘里已有同名且同大小的文件就跳过不重传。
+    # （只认「名 + 大小」都对上：同名不同大小是不同版本，不能跳过。）
+    # 分享传到一半死了，换个新分享链接重提时，已传好的集数直接跳过，
+    # 只传剩下的。跳过检查失败也不拦提交：全量重传，顶多多传几集。
+    skipped = []
+    try:
+        tgt_client = make_client(tgt_cloud, store)
+        to_transfer, skipped = _skip_check_target(tgt_client, tgt_cloud,
+                                                  target or "", files)
+        files = to_transfer
+        skipped = [{"name": s.get("name") or "",
+                    "size": int(s.get("size") or 0),
+                    "rel_dir": s.get("rel_dir") or ""}
+                   for s in skipped]
+    except Exception:
+        skipped = []
+    if not files:
+        # 全跳过了：一个任务也不建，直接告诉用户
+        return {"ok": True, "src_cloud": "quark", "count": 0, "jobs": [],
+                "skipped": skipped, "skipped_count": len(skipped),
+                "total": len(skipped)}
+    jobs = []
+    for f in files:
+        share = {"pwd_id": pwd_id, "passcode": code, "stoken": stoken,
+                 "fid_token": f.get("share_fid_token") or "",
+                 "share_url": share_url}
+        job = submit_transfer_job(
+            src_cloud="quark", fid=str(f.get("fid") or ""),
+            name=f.get("name") or "", size=int(f.get("size") or 0),
+            tgt_cloud=tgt_cloud, target=target,
+            delete_after=False, rel_dir=f.get("rel_dir") or "",
+            share=share)
+        jobs.append(job)
+    return {"ok": True, "src_cloud": "quark", "count": len(jobs),
+            "jobs": jobs, "skipped": skipped,
+            "skipped_count": len(skipped), "total": len(jobs) + len(skipped)}
+
+
+SHARE_HANDLERS = {
+    "quark": _submit_quark_share,
+}
 
 
 def _run_transfer_job(job, src_client, tgt_client, fid, size,
@@ -1058,6 +1292,7 @@ def _run_transfer_job(job, src_client, tgt_client, fid, size,
     tgt_name = cloud_name(job.tgt_cloud)
     sem = _acquire_upload_slot()
     source = None
+    share_ctx = getattr(job, "share", None)
     try:
         if job.cancelled:
             job.state = "cancelled"
@@ -1079,6 +1314,8 @@ def _run_transfer_job(job, src_client, tgt_client, fid, size,
                 _fire_done(job, False, job.message)
                 return
 
+        # 分享任务的 src_client 在 submit_transfer_job 里已经是
+        # QuarkShareClient（免转存取链），这里和普通任务一样直接建流。
         source = UrlStreamSource(src_client, fid, size, job.name)
         job.attempts = 1
         # 断点续传：按（目标云，目标目录，文件名，大小）取上次未完成的会话。
@@ -1119,6 +1356,23 @@ def _run_transfer_job(job, src_client, tgt_client, fid, size,
             store.clear_resume_session(resume_key)
         except Exception:
             pass
+        # 分享直传安全校验（只对分享任务做，普通任务走老流程）：
+        # 传完核对目标文件大小，必须与源一致。大小不符 = 传残了，删掉
+        # 目标盘上的不完整文件再报失败，不让残文件冒充传完。
+        # fast=True 是秒传命中（目标盘早有该文件），不校验。
+        if share_ctx and not (result or {}).get("fast"):
+            new_fid = str((result or {}).get("fid") or "")
+            if new_fid:
+                actual_size = _target_file_size(
+                    tgt_client, upload_parent, new_fid, job.name)
+                if actual_size is not None and actual_size != size:
+                    _delete_target_file(tgt_client, new_fid)
+                    raise ValueError(
+                        f"大小不符，已删除不完整文件：目标 "
+                        f"{actual_size} 字节，源 {size} 字节")
+                if actual_size is None:
+                    store.log(f"{src_name}→{tgt_name} {job.name}：传完未能核对"
+                              "目标大小（目标列表读取失败），按成功处理", "warning")
         actual = (result or {}).get("name") or job.name
         if (result or {}).get("fast"):
             job.state = "fast"
@@ -1129,14 +1383,17 @@ def _run_transfer_job(job, src_client, tgt_client, fid, size,
         if actual != job.name:
             job.message += f"（实际文件名：{actual}）"
 
-        store.cloud_mark_moved(job.src_cloud, fid, job.tgt_cloud,
-                               target, job.name, size, "done")
-        if delete_after:
-            ok, msg = route_sync.delete_source(
-                job.src_cloud, fid, job.name, job.tgt_cloud, target,
-                delete_after=True)
-            job.message = (f"已搬运到{tgt_name}，{src_name}源文件已删除" if ok
-                           else f"已搬运到{tgt_name}；删{src_name}源暂缓：{msg}")
+        if not share_ctx:
+            # 分享任务不记 cloud_mark_moved（源是分享不是盘内文件），
+            # 绝不删源——分享里的文件永远保留，delete_after 恒为 False。
+            store.cloud_mark_moved(job.src_cloud, fid, job.tgt_cloud,
+                                   target, job.name, size, "done")
+            if delete_after:
+                ok, msg = route_sync.delete_source(
+                    job.src_cloud, fid, job.name, job.tgt_cloud, target,
+                    delete_after=True)
+                job.message = (f"已搬运到{tgt_name}，{src_name}源文件已删除" if ok
+                               else f"已搬运到{tgt_name}；删{src_name}源暂缓：{msg}")
         store.log(f"{src_name}→{tgt_name}完成：{job.name}", "info")
         _fire_done(job, True, job.message)
     except (StreamReadError, Exception) as e:
@@ -1147,8 +1404,9 @@ def _run_transfer_job(job, src_client, tgt_client, fid, size,
             job.state = "failed"
             job.message = str(e)
             store.log(f"{src_name}→{tgt_name}失败 {job.name}：{e}", "error")
-            route_sync.mark_failed(job.src_cloud, fid, job.tgt_cloud,
-                                   job.message, target)
+            if not share_ctx:
+                route_sync.mark_failed(job.src_cloud, fid, job.tgt_cloud,
+                                       job.message, target)
             _fire_done(job, False, job.message)
     finally:
         if source is not None:
@@ -1255,6 +1513,68 @@ def api_route_moved_delete():
 # ---------------------------------------------------------------------------
 # 传输列表 API
 # ---------------------------------------------------------------------------
+@app.route("/api/transfer/share_submit", methods=["POST"])
+def api_transfer_share_submit():
+    """分享直传：把分享链接里的文件直接搬到目标盘，不用先存进源盘。
+
+    入参 {share_url, src_cloud?, tgt_cloud, target?, passcode?,
+          delete_after?}。
+    - src_cloud 省略时按分享链接域名识别；与链接域名不符时报错。
+    - delete_after 一律按 False 处理：分享源文件永不删除。
+    - 先预检（解析分享、列出全部文件），分享已取消/失效时直接报错、
+      零任务提交；再按（文件名+大小）跳过目标盘里已存在的文件；
+      剩余文件每文件一个任务，逐集显示进度、各自失败互不影响。
+    - 目前仅夸克实现；其余盘返回未支持的原因（客户端里没有分享接口）。
+    """
+    d = request.get_json(silent=True) or {}
+    share_url = str(d.get("share_url") or "").strip()
+    tgt_cloud = str(d.get("tgt_cloud") or "")
+    target = str(d.get("target") or "")
+    passcode = str(d.get("passcode") or "")
+    if not share_url:
+        return jsonify({"ok": False, "message": "请粘贴分享链接"})
+    if tgt_cloud not in CLOUDS:
+        return jsonify({"ok": False, "message": f"不支持的目标云盘：{tgt_cloud}"})
+    detected = detect_share_cloud(share_url)
+    src_cloud = str(d.get("src_cloud") or "") or detected or ""
+    if not src_cloud:
+        return jsonify({"ok": False,
+                        "message": "无法从链接识别来源云盘，请确认是夸克/百度/阿里/115/123/189 分享链接"})
+    if detected and src_cloud != detected:
+        return jsonify({"ok": False,
+                        "message": f"链接域名对应 {cloud_name(detected)}，"
+                                   f"与指定的来源 {cloud_name(src_cloud)} 不符"})
+    if src_cloud == tgt_cloud:
+        return jsonify({"ok": False, "message": "源和目标不能是同一个云盘"})
+    handler = SHARE_HANDLERS.get(src_cloud)
+    if handler is None:
+        reason = SHARE_UNSUPPORTED.get(
+            src_cloud, f"{cloud_name(src_cloud)}分享直传尚未实现")
+        return jsonify({"ok": False, "message": reason})
+    try:
+        out = handler(share_url, passcode, tgt_cloud, target)
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)})
+    jobs = out.get("jobs") or []
+    skipped = out.get("skipped") or []
+    return jsonify({
+        "ok": True,
+        "src_cloud": src_cloud,
+        "src_cloud_name": cloud_name(src_cloud),
+        "tgt_cloud": tgt_cloud,
+        "count": out.get("count") if out.get("count") is not None else len(jobs),
+        "total": out.get("total") or 0,
+        "submitted": len(jobs),
+        "skipped": [{"name": s.get("name"), "size": s.get("size"),
+                     "rel_dir": s.get("rel_dir") or ""}
+                    for s in skipped],
+        "skipped_count": len(skipped),
+        "jobs": [j.to_dict() for j in jobs],
+        "message": (f"已提交 {len(jobs)} 个文件"
+                    + (f"，跳过目标盘已有的 {len(skipped)} 个" if skipped else "")),
+    })
+
+
 @app.route("/api/transfer/submit", methods=["POST"])
 def api_transfer_submit():
     d = request.get_json(silent=True) or {}
@@ -1371,7 +1691,10 @@ def api_transfer_retry():
                 src_cloud=old.src_cloud, fid=fid, name=old.name, size=old.size,
                 tgt_cloud=old.tgt_cloud, target=old.target_id or "",
                 delete_after=old.delete_after,
-                rel_dir=getattr(old, "rel_dir", ""))
+                rel_dir=getattr(old, "rel_dir", ""),
+                # 分享任务重试带上分享上下文（stoken 过期由
+                # QuarkShareClient 取链时自动重换）
+                share=getattr(old, "share", None))
             return jsonify({"ok": True, "job": job.to_dict()})
         except Exception as e:
             return jsonify({"ok": False, "message": str(e)})
