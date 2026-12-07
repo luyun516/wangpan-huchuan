@@ -164,6 +164,46 @@ def api_cloud_list(key):
         return jsonify({"ok": False, "message": str(e)})
 
 
+@app.route("/api/cloud/<key>/mkdir", methods=["POST"])
+def api_cloud_mkdir(key):
+    """在某云盘当前目录下新建一个文件夹（文件浏览器里的“新建”按钮用）。
+
+    入参 {"parent_id": "<目录 id>", "name": "<文件夹名>"}，parent_id 为空
+    时用该盘根目录。成功返回 {"ok": True, "id": "<新目录 id>"}。
+
+    各盘驱动的建目录方法名不统一，按 make_dir / _mkdir / ensure_dir
+    的顺序取第一个有的调；三个都没有的盘返回干净的 JSON 错误，不抛
+    traceback。九盘现状：quark / 139 / 189 / 阿里 / 光鸭 / 123 / 联通
+    有 make_dir 或 _mkdir，百度 / 115 走 ensure_dir。
+    """
+    if key not in CLOUDS:
+        return jsonify({"ok": False, "message": f"不支持的云盘：{key}"}), 404
+    data = request.get_json(silent=True) or {}
+    parent_id = data.get("parent_id") or root_id(key)
+    name = (data.get("name") or "").strip()
+    if not name:
+        return jsonify({"ok": False, "message": "文件夹名不能为空"})
+    if "/" in name or "\\" in name:
+        return jsonify({"ok": False, "message": "文件夹名不能包含 / 或 \\"})
+    try:
+        client = make_client(key, store)
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)})
+    try:
+        if hasattr(client, "make_dir"):
+            nid = client.make_dir(parent_id, name)
+        elif hasattr(client, "_mkdir"):
+            nid = client._mkdir(parent_id, name)
+        elif hasattr(client, "ensure_dir"):
+            nid = client.ensure_dir(name, parent_id)
+        else:
+            return jsonify({"ok": False,
+                            "message": f"{CLOUDS[key]['name']}不支持新建文件夹"})
+        return jsonify({"ok": True, "id": str(nid or "")})
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)})
+
+
 @app.route("/api/cloud/<key>/delete", methods=["POST"])
 def api_cloud_delete(key):
     """删除某云盘上选中的文件（文件浏览器里的“删除”按钮用）。
@@ -1699,8 +1739,8 @@ def api_transfer_cancel_batch():
                 job.message = "已取消"
                 job.finished_at = int(time.time())
                 changed += 1
-        if changed:
-            _save_jobs()
+    if changed:
+        _save_jobs()
     return jsonify({"ok": True, "cancelled": changed})
 
 
@@ -1736,6 +1776,46 @@ def api_transfer_retry():
         except Exception as e:
             return jsonify({"ok": False, "message": str(e)})
     return jsonify({"ok": False, "message": "该任务类型不支持重试"}), 400
+
+
+@app.route("/api/transfer/retry-batch", methods=["POST"])
+def api_transfer_retry_batch():
+    """一键重试全部失败任务：只重试 state == "failed" 的 transfer 任务，
+    已取消（cancelled）的不动（行内有单个“启动”按钮，不走批量）。
+    每条按单条重试的同款逻辑重提交（清冷却、删旧记录、按原参数新提交）。"""
+    with _job_lock:
+        olds = [v for v in _upload_jobs.values() if v.state == "failed"]
+    retried, failed = 0, []
+    for old in olds:
+        if old.kind != "transfer":
+            failed.append(old.name)
+            continue
+        fid = getattr(old, "src_fid", "") or ""
+        if not fid or not old.src_cloud or not old.tgt_cloud:
+            failed.append(old.name)
+            continue
+        route_sync.clear_cooled((old.src_cloud, fid, old.tgt_cloud,
+                                 old.target_id or ""))
+        with _job_lock:
+            _upload_jobs.pop(old.id, None)
+        _save_jobs()
+        try:
+            submit_transfer_job(
+                src_cloud=old.src_cloud, fid=fid, name=old.name, size=old.size,
+                tgt_cloud=old.tgt_cloud, target=old.target_id or "",
+                delete_after=old.delete_after,
+                rel_dir=getattr(old, "rel_dir", ""),
+                # 重试也走断点：上次已传的分片不再重传
+                resume=getattr(old, "resume", None),
+                # 分享任务重试带上分享上下文（stoken 过期由
+                # QuarkShareClient 取链时自动重换）
+                share=getattr(old, "share", None))
+            retried += 1
+        except Exception:
+            failed.append(old.name)
+    return jsonify({"ok": True, "retried": retried, "failed": failed,
+                    "message": f"已重试 {retried} 个失败任务"
+                               + (f"，{len(failed)} 个重试失败" if failed else "")})
 
 
 @app.route("/api/transfer/delete", methods=["POST"])
@@ -1781,6 +1861,35 @@ def api_transfer_delete_batch():
 
 @app.route("/api/transfer/clear", methods=["POST"])
 def api_transfer_clear():
+    """清已结束的传输记录。不传 id 时清全部已结束（老行为）；传 id（或
+    ids 列表）只删指定的那几条，且只允许删已结束状态（done / fast /
+    failed / cancelled）的记录，进行中的任务绝不能经这条删掉。"""
+    d = request.get_json(silent=True) or {}
+    ids = d.get("ids")
+    if ids is None and d.get("id"):
+        ids = [d.get("id")]
+    if isinstance(ids, str):
+        ids = [ids]
+    if ids is not None:
+        ids = [str(x) for x in ids if str(x)]
+        if not ids:
+            return jsonify({"ok": False, "message": "没有要删除的记录"})
+        with _job_lock:
+            missing = [i for i in ids if i not in _upload_jobs]
+            if missing:
+                return jsonify({"ok": False,
+                                "message": "任务不存在：" + "、".join(missing[:3])})
+            busy = [_upload_jobs[i].name for i in ids
+                    if _upload_jobs[i].state not in
+                    ("done", "fast", "failed", "cancelled")]
+            if busy:
+                return jsonify({"ok": False,
+                                "message": "只能删除已结束的任务，进行中的不能删："
+                                           + "、".join(busy[:3])})
+            for i in ids:
+                _upload_jobs.pop(i, None)
+        _save_jobs()
+        return jsonify({"ok": True, "deleted": len(ids)})
     with _job_lock:
         for k in [k for k, v in _upload_jobs.items()
                   if v.state in ("done", "fast", "failed", "cancelled")]:

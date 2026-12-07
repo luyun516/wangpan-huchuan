@@ -1,0 +1,73 @@
+# 多网盘互传 Windows exe 打包（GitHub Actions）。
+#
+# 本机 Wine 跑不起来，改走 windows-latest runner。
+# 打包用 Windows 版源码：windows/cloud-sync.spec 以 windows/app/ 为源
+# （不要用仓库根目录的 cloud-sync.spec，那个是 NAS 版 app/ 的源）。
+# 产物：windows/dist/多网盘互传.exe（PyInstaller 单文件）。
+#
+# 触发：手动（workflow_dispatch）或推 windows/** 改动时自动跑。
+# 冒烟：把 exe + windows/app/ 拷到干净目录（和发给用户的 zip 布局一致），
+# 启动后 curl http://127.0.0.1:8028/ 返回 200 且首页含新版标记才算过。
+
+name: Build Windows exe
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'windows/**'
+      - '.github/workflows/build-windows.yml'
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install PyInstaller
+        run: pip install pyinstaller
+
+      - name: Build exe
+        working-directory: windows
+        run: pyinstaller --noconfirm --clean cloud-sync.spec
+
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          $testDir = "$env:TEMP\cloudsync-smoke"
+          if (Test-Path $testDir) { Remove-Item $testDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $testDir | Out-Null
+          Copy-Item windows\dist\多网盘互传.exe $testDir\
+          Copy-Item windows\app $testDir\app -Recurse
+          $proc = Start-Process -FilePath "$testDir\多网盘互传.exe" -PassThru -WindowStyle Hidden
+          try {
+            $ok = $false
+            $body = ""
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep -Seconds 2
+              try {
+                $r = Invoke-WebRequest -Uri http://127.0.0.1:8028/ -UseBasicParsing -TimeoutSec 5
+                if ($r.StatusCode -eq 200) { $ok = $true; $body = $r.Content; break }
+              } catch {}
+            }
+            if (-not $ok) { throw "smoke test failed: no HTTP 200 from http://127.0.0.1:8028/ within 60s" }
+            if ($body -notmatch "转存其他网盘") { throw "smoke test failed: index page does not contain 转存其他网盘 (not the new UI?)" }
+            if ($body -notmatch "存入") { throw "smoke test failed: index page does not contain 存入 (not the new UI?)" }
+            Write-Host "smoke test passed: server up and serving new UI"
+          } finally {
+            if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+          }
+
+      - name: Upload exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloud-sync-exe
+          path: windows/dist/多网盘互传.exe
+          if-no-files-found: error
