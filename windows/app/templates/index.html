@@ -288,7 +288,6 @@ code{background:var(--panel-2);padding:2px 6px;border-radius:5px;font-size:12px}
         <h2>我的网盘</h2>
         <p>点一个网盘图标进去，浏览它的目录、勾选要搬运的文件</p>
       </div>
-      <button class="btn sm ghost" onclick="loadClouds().then(renderDrives)">刷新状态</button>
     </div>
     <div class="drive-grid" id="drive-grid"><div class="empty">正在读取网盘列表…</div></div>
   </section>
@@ -490,6 +489,7 @@ document.querySelectorAll("nav button").forEach(b => {
     document.querySelectorAll(".pane").forEach(p => p.classList.remove("on"));
     $("pane-" + b.dataset.pane).classList.add("on");
     if(b.dataset.pane === "transfer") loadTransfer();
+    if(b.dataset.pane === "done") loadDone();
     if(b.dataset.pane === "login") loadClouds();
     if(b.dataset.pane === "logs") loadLogs();
   };
@@ -816,7 +816,7 @@ function wRenderTgtIcons(){
     box.parentNode.appendChild(tipEl);
   }
   tipEl.innerHTML = usable.length
-    ? "点一个网盘图标，接着选它里面的目录"
+    ? "点一个网盘图标，接着进里面选目录"
     : '还没有可用的目标网盘（灰色的都没登录）。先去 <a onclick="closeWModal();switchPane(&#39;login&#39;)" style="cursor:pointer;font-weight:700">配置登录</a> 里登录至少一个别的网盘。';
 }
 function wPickTgtCloud(key){
@@ -978,7 +978,7 @@ function openDrive(key){
   const lg = $("b-logo"); if(lg) lg.textContent = m.letter;
   if(lg) lg.style.background = m.bg;
   const sb = $("b-sub");
-  if(sb) sb.innerHTML = c.logged_in ? '<span style="color:#2e9e68">●</span>' : '';
+  if(sb) sb.innerHTML = c.logged_in ? '<span style="color:#2e9e68">● 已登录</span>' : '';
   _w.sel.clear(); _w.stack = []; _w.page = [];
   _w.cur = {id:"", name:"根目录"};
   wRenderSel();
@@ -1125,19 +1125,12 @@ async function wTgtGo(fid, name){
   html += dirs.length
     ? dirs.map(d => `<div class="w-row">
         <span style="flex:1;cursor:pointer;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" onclick="wTgtEnter('${esc(d.id)}','${esc(d.name)}')">📁 ${esc(d.name)}</span>
-        <button class="btn sm ghost" onclick="event.stopPropagation();wTgtPick('${esc(d.id)}','${esc(d.name)}')">选它</button>
       </div>`).join("")
     : '<div class="empty">这个目录没有子文件夹，直接点「确认传输」就行</div>';
   box.innerHTML = html;
 }
 function wTgtEnter(id, name){ if(_w.target.id) _tgtStack.push(_w.target); wTgtGo(id, name); }
 function wTgtUp(){ const p = _tgtStack.pop(); if(p) wTgtGo(p.id, p.name); else wTgtGo("__root__"); }
-function wTgtPick(id, name){
-  _w.target = {id, name: name || ""};
-  const tn = $("w-target-name"); if(tn) tn.value = _w.target.name;
-  toast(`目标目录：${_w.target.name}`, true);
-  wTgtGo(id, name);
-}
 function closeWModal(){ const m = $("w-modal"); if(m) m.style.display = "none"; wSetStep(1); }
 async function wConfirm(){
   const sc = $("w-src-cloud").value, tc = $("w-tgt-cloud").value;
@@ -1350,8 +1343,14 @@ async function retryAllFailed(){
 /* ---------- 已完成 ---------- */
 let _doneJobs = [];
 async function loadDone(){
-  const j = await api("/api/transfer/list");
-  if(!j || !j.ok) return;
+  let j;
+  try { j = await api("/api/transfer/list"); }
+  catch(e){ j = null; }
+  if(!j || !j.ok){
+    const body = $("done-body");
+    if(body) body.innerHTML = `<tr><td colspan="2" class="empty">加载失败，点刷新重试</td></tr>`;
+    return;
+  }
   _doneJobs = (j.jobs || []).filter(x => ["done", "fast"].includes(x.state))
     .sort((a, b) => (b.finished_at || 0) - (a.finished_at || 0));
   renderDone();

@@ -2,12 +2,15 @@
 """多网盘互传 Windows exe 打包配置（PyInstaller）。
 
 用法（Windows 上）：
-  pip install pyinstaller
+  pip install pyinstaller pywebview
   pyinstaller cloud-sync.spec
-产物：dist/多网盘互传.exe（单文件，双击运行，浏览器开 http://127.0.0.1:8028）
+产物：dist/多网盘互传.exe（单文件，双击运行，pywebview 独立窗口，
+Edge WebView2；WebView2 不可用时退回浏览器。窗口关了进程就退出。）
 数据（凭据/任务）存在 exe 旁边的 data 文件夹。
 """
 import os
+
+from PyInstaller.utils.hooks import collect_all
 
 SPEC_DIR = os.path.dirname(os.path.abspath(SPEC))
 APP_DIR = os.path.join(SPEC_DIR, "app")
@@ -17,14 +20,22 @@ APP_DIR = os.path.join(SPEC_DIR, "app")
 # exe 启动即报 ModuleNotFoundError（2026-12-07 首跑实证）。
 VENDOR_DIR = os.path.join(APP_DIR, "vendor")
 
+# pywebview：Windows 上走 Edge WebView2，底层是 pythonnet（clr）+
+# webview/lib/ 里的 WebView2 互操作 DLL（Microsoft.Web.WebView2.*.dll、
+# 各架构的 WebView2Loader.dll）。只靠 hiddenimports 带不进这些 DLL，
+# 必须用 collect_all 把整个 webview 包的 datas/binaries/hiddenimports
+# 都收进来，否则窗口打不开（实测教训：缺 DLL 时 import 不报错，
+# 要到 create_window 才崩）。
+_wv_datas, _wv_binaries, _wv_hiddenimports = collect_all("webview")
+
 a = Analysis(
     [os.path.join(SPEC_DIR, "run_exe.py")],
     pathex=[SPEC_DIR, VENDOR_DIR],
-    binaries=[],
+    binaries=_wv_binaries,
     datas=[
         (os.path.join(APP_DIR, "templates"), "app/templates"),
         (os.path.join(APP_DIR, "static"), "app/static"),
-    ],
+    ] + _wv_datas,
     hiddenimports=[
         "flask",
         "jinja2",
@@ -41,7 +52,13 @@ a = Analysis(
         "blinker",
         "click",
         "itsdangerous",
-    ],
+        # pywebview（Edge WebView2 后端，走 pythonnet/clr）
+        "webview",
+        "webview.platforms.edgechromium",
+        "webview.platforms.winforms",
+        "clr",
+        "Python.Runtime",
+    ] + _wv_hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -64,7 +81,8 @@ exe = EXE(
     upx=True,
     upx_exclude=[],
     runtime_tmpdir=None,
-    console=True,
+    # 独立窗口模式：不要黑控制台窗口；启动失败由 run_exe.py 弹提示框。
+    console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,

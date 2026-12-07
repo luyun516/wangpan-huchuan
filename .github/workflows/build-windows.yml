@@ -5,9 +5,16 @@
 # （不要用仓库根目录的 cloud-sync.spec，那个是 NAS 版 app/ 的源）。
 # 产物：windows/dist/多网盘互传.exe（PyInstaller 单文件）。
 #
+# 双击 exe 后开 pywebview 独立窗口（Edge WebView2），不再走浏览器；
+# WebView2 不可用时退回浏览器。关窗口后进程退出。
+#
 # 触发：手动（workflow_dispatch）或推 windows/** 改动时自动跑。
 # 冒烟：把 exe + windows/app/ 拷到干净目录（和发给用户的 zip 布局一致），
-# 启动后 curl http://127.0.0.1:8028/ 返回 200 且首页含新版标记才算过。
+# 以 CLOUD_SYNC_NO_WINDOW=1 启动（只起服务、不开窗口），
+# curl http://127.0.0.1:8028/ 返回 200 且首页含新版标记才算过。
+# 注意：runner 是无界面的，窗口本身在 runner 上测不了——
+# 这里只验证服务能起来、页面是新版、窗口代码能进包；
+# 窗口真机表现（WebView2 弹出、关窗口退出）只能在用户电脑上验。
 
 name: Build Windows exe
 
@@ -31,8 +38,13 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install PyInstaller
-        run: pip install pyinstaller
+      - name: Install PyInstaller and pywebview
+        run: pip install pyinstaller pywebview
+
+      - name: Verify pywebview packaging inputs
+        run: |
+          python -c "import webview; print('pywebview', webview.__version__)"
+          python -c "from PyInstaller.utils.hooks import collect_all; d, b, h = collect_all('webview'); print('webview datas:', len(d), 'binaries:', len(b), 'hiddenimports:', len(h)); assert d, 'collect_all(webview) returned no datas'"
 
       - name: Build exe
         working-directory: windows
@@ -46,6 +58,8 @@ jobs:
           New-Item -ItemType Directory -Path $testDir | Out-Null
           Copy-Item windows\dist\多网盘互传.exe $testDir\
           Copy-Item windows\app $testDir\app -Recurse
+          # 无界面 runner：只起服务、不开窗口
+          $env:CLOUD_SYNC_NO_WINDOW = "1"
           $proc = Start-Process -FilePath "$testDir\多网盘互传.exe" -PassThru -WindowStyle Hidden
           try {
             $ok = $false
@@ -60,6 +74,10 @@ jobs:
             if (-not $ok) { throw "smoke test failed: no HTTP 200 from http://127.0.0.1:8028/ within 60s" }
             if ($body -notmatch "转存其他网盘") { throw "smoke test failed: index page does not contain 转存其他网盘 (not the new UI?)" }
             if ($body -notmatch "存入") { throw "smoke test failed: index page does not contain 存入 (not the new UI?)" }
+            if ($body -match "选它") { throw "smoke test failed: index page still contains 选它 (old target picker?)" }
+            if ($body -match "wTgtPick") { throw "smoke test failed: index page still contains wTgtPick (old target picker?)" }
+            if ($body -notmatch "● 已登录") { throw "smoke test failed: index page does not contain ● 已登录 (green dot + login status missing?)" }
+            if ($body -match "刷新状态") { throw "smoke test failed: index page still contains 刷新状态 (should be removed)" }
             Write-Host "smoke test passed: server up and serving new UI"
           } finally {
             if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
