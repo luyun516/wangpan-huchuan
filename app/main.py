@@ -1709,6 +1709,80 @@ def api_transfer_cancel_batch():
     return jsonify({"ok": True, "cancelled": changed})
 
 
+@app.route("/api/transfer/start-batch", methods=["POST"])
+def api_transfer_start_batch():
+    """批量开始选中的任务：已暂停的走继续（resume），失败/已取消的走
+    重试（按原参数重提交），进行中的跳过。"""
+    data = request.get_json(force=True, silent=True) or {}
+    ids = data.get("ids") or []
+    if not isinstance(ids, list):
+        return jsonify({"ok": False, "message": "参数错误"}), 400
+    started, failed = 0, []
+    for jid in ids:
+        jid = str(jid)
+        with _job_lock:
+            job = _upload_jobs.get(jid)
+        if not job:
+            failed.append(jid)
+            continue
+        if job.state == "paused":
+            with _job_lock:
+                ok = bool(job.unpause())
+            if ok:
+                _save_jobs()
+                started += 1
+            else:
+                failed.append(job.name)
+        elif job.state in ("failed", "cancelled"):
+            if job.kind != "transfer":
+                failed.append(job.name)
+                continue
+            fid = getattr(job, "src_fid", "") or ""
+            if not fid or not job.src_cloud or not job.tgt_cloud:
+                failed.append(job.name)
+                continue
+            route_sync.clear_cooled((job.src_cloud, fid, job.tgt_cloud,
+                                     job.target_id or ""))
+            with _job_lock:
+                _upload_jobs.pop(jid, None)
+            _save_jobs()
+            try:
+                submit_transfer_job(
+                    src_cloud=job.src_cloud, fid=fid, name=job.name, size=job.size,
+                    tgt_cloud=job.tgt_cloud, target=job.target_id or "",
+                    delete_after=job.delete_after,
+                    rel_dir=getattr(job, "rel_dir", ""),
+                    # 分享任务重试带上分享上下文（stoken 过期由
+                    # QuarkShareClient 取链时自动重换）
+                    share=getattr(job, "share", None))
+                started += 1
+            except Exception:
+                failed.append(job.name)
+        # 进行中 / 已完成：跳过
+    return jsonify({"ok": True, "started": started, "failed": failed,
+                    "message": f"已开始 {started} 个任务"
+                               + (f"，{len(failed)} 个失败" if failed else "")})
+
+
+@app.route("/api/transfer/pause-batch", methods=["POST"])
+def api_transfer_pause_batch():
+    """批量暂停选中的任务：只暂停进行中且未暂停的任务。"""
+    data = request.get_json(force=True, silent=True) or {}
+    ids = data.get("ids") or []
+    if not isinstance(ids, list):
+        return jsonify({"ok": False, "message": "参数错误"}), 400
+    changed = 0
+    with _job_lock:
+        for jid in ids:
+            job = _upload_jobs.get(str(jid))
+            if job and job.state in ACTIVE_STATES and job.state != "paused":
+                if job.pause():
+                    changed += 1
+    if changed:
+        _save_jobs()
+    return jsonify({"ok": True, "paused": changed})
+
+
 @app.route("/api/transfer/retry", methods=["POST"])
 def api_transfer_retry():
     data = request.get_json(force=True, silent=True) or {}

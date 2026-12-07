@@ -369,16 +369,16 @@ code{background:var(--panel-2);padding:2px 6px;border-radius:5px;font-size:12px}
     </div>
 
     <div class="card">
-      <div class="row" id="job-tabs" style="gap:6px;margin-bottom:10px">
-        <button class="btn sm tab active" data-f="open" onclick="setJobFilter('open', this)">进行中+失败</button>
-        <button class="btn sm tab" data-f="active" onclick="setJobFilter('active', this)">进行中</button>
-        <button class="btn sm tab" data-f="failed" onclick="setJobFilter('failed', this)">失败</button>
-        <button class="btn sm ghost" onclick="retryAllFailed()">重试全部失败</button>
+      <div class="row" style="gap:8px;margin-bottom:10px;padding:8px 10px;background:rgba(255,255,255,.5);border:1px solid var(--line);border-radius:9px">
+        <label style="margin:0;display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12.5px;color:var(--text)">
+          <input type="checkbox" id="tr-all" style="width:auto" onchange="toggleAllTransfer(this.checked)"> 全选进行中
+        </label>
+        <button class="btn sm ghost" onclick="startSelectedTransfer()">开始任务</button>
+        <button class="btn sm ghost" onclick="pauseSelectedTransfer()">暂停</button>
+        <button class="btn sm danger" onclick="deleteSelectedTransfer()">删除</button>
+        <span class="meta" id="tr-sel-count" style="margin:0">已选 0 个</span>
         <span style="flex:1"></span>
-        <span class="meta" id="tr-summary" style="margin:0 8px 0 0"></span>
-        <button class="btn sm ghost" onclick="loadTransfer()">刷新</button>
-        <button class="btn sm ghost" onclick="clearTransfer()">清空已结束</button>
-        <button class="btn sm ghost" onclick="dedupeTransfer()">清理重复</button>
+        <span class="meta" id="tr-summary" style="margin:0"></span>
       </div>
       <div class="scroll" style="max-height:calc(100vh - 360px)">
         <div id="tr-list" class="tr-list"><div class="empty">暂无传输任务</div></div>
@@ -1230,15 +1230,15 @@ function renderTransfer(jobs){
   }
   setTxt("tr-summary", `共 ${jobs.length} · 进行中 ${active} · 已完成 ${done} · 失败 ${failed}`);
 
-  // 传输列表只显示进行中 + 失败；已完成任务只在“历史记录”页看
+  // 传输列表只显示进行中（含已暂停）+ 失败；已完成任务只在“历史记录”页看
   let list = jobs.filter(j => ACTIVE_STATES.includes(j.state) || ["failed","cancelled"].includes(j.state));
-  if(_jobFilter === "active") list = actJobs;
-  if(_jobFilter === "failed") list = jobs.filter(j => ["failed","cancelled"].includes(j.state));
 
   const box = $("tr-list");
   if(!box) return;
+  const prevChecked = new Set([...box.querySelectorAll(".tr-cb:checked")].map(c => c.dataset.id));
   if(!jobs.length || !list.length){
     box.innerHTML = `<div class="empty">${jobs.length ? "该分类下没有任务" : "暂无传输任务"}</div>`;
+    syncTransferSel();
     return;
   }
   box.innerHTML = list.map(j => {
@@ -1250,15 +1250,6 @@ function renderTransfer(jobs){
     const isCancelled = j.state === "cancelled";
     const pct = Math.max(0, Math.min(100, j.percent || 0));
     const fillCls = isDone ? " done" : (isFail ? " fail" : (isPaused ? " paused" : ""));
-    let ops = "";
-    if(isActive){
-      ops = isPaused
-        ? `<button class="btn sm ghost" onclick="resumeJob('${esc(j.id)}')">继续</button>`
-        : `<button class="btn sm ghost" onclick="pauseJob('${esc(j.id)}')">暂停</button>`;
-    } else if(isFail || isCancelled){
-      ops = `<button class="btn sm ghost" onclick="retryJob('${esc(j.id)}')">${isCancelled ? "启动" : "重试"}</button>`;
-    }
-    ops += `<button class="btn sm ghost" onclick="deleteJob('${esc(j.id)}')">删除</button>`;
     const stats = [];
     if(isActive){
       if(j.speed) stats.push(`<span>${fmtSpeed(j.speed)}</span>`);
@@ -1272,6 +1263,7 @@ function renderTransfer(jobs){
     }
     if(j.message) stats.push(`<span style="color:${isFail ? "#d6455e" : "var(--muted)"}">${esc(j.message)}</span>`);
     return `<div class="tr-item ${isPaused ? "paused" : (isActive ? "active" : (isFail ? "fail" : ""))}">
+      <input type="checkbox" class="tr-cb" data-id="${esc(j.id)}" onchange="syncTransferSel()">
       <i class="tr-icon">${docIcon(17)}</i>
       <div class="tr-main">
         <div class="tr-name" title="${esc(j.name)}">${esc(j.name)}</div>
@@ -1285,13 +1277,47 @@ function renderTransfer(jobs){
       <div class="tr-side">
         ${j.resumed && isActive ? `<span class="tag tag-blue" title="上次中断时已传 ${fmtSize(j.resumed_from || 0)}，本次接着传">续传</span>` : ""}
         ${isCancelled ? "" : `<span class="${cls}">${txt}</span>`}
-        <div class="tr-ops">${ops}</div>
       </div>
     </div>`;
   }).join("");
+  box.querySelectorAll(".tr-cb").forEach(c => { if(prevChecked.has(c.dataset.id)) c.checked = true; });
+  syncTransferSel();
+}
+function syncTransferSel(){
+  const cbs = [...document.querySelectorAll(".tr-cb")];
+  const checked = cbs.filter(c => c.checked).length;
+  const cnt = $("tr-sel-count"); if(cnt) cnt.textContent = `已选 ${checked} 个`;
+  for(const id of ["tr-all"]){
+    const el = $(id); if(!el) continue;
+    el.checked = cbs.length > 0 && checked === cbs.length;
+    el.indeterminate = checked > 0 && checked < cbs.length;
+  }
 }
 function toggleAllTransfer(on){
   document.querySelectorAll(".tr-cb").forEach(c => c.checked = on);
+  syncTransferSel();
+}
+async function startSelectedTransfer(){
+  const ids = [...document.querySelectorAll(".tr-cb:checked")].map(c => c.dataset.id);
+  if(!ids.length) return toast("请先勾选要开始的任务", false);
+  const j = await api("/api/transfer/start-batch", {method:"POST", body: JSON.stringify({ids})});
+  toast(j.ok ? (j.message || `已开始 ${j.started} 个任务`) : (j.message || "开始失败"), j.ok);
+  loadTransfer();
+}
+async function pauseSelectedTransfer(){
+  const ids = [...document.querySelectorAll(".tr-cb:checked")].map(c => c.dataset.id);
+  if(!ids.length) return toast("请先勾选要暂停的任务", false);
+  const j = await api("/api/transfer/pause-batch", {method:"POST", body: JSON.stringify({ids})});
+  toast(j.ok ? `已暂停 ${j.paused} 个任务` : (j.message || "暂停失败"), j.ok);
+  loadTransfer();
+}
+async function deleteSelectedTransfer(){
+  const ids = [...document.querySelectorAll(".tr-cb:checked")].map(c => c.dataset.id);
+  if(!ids.length) return toast("请先勾选要删除的任务", false);
+  if(!confirm(`确定删除选中的 ${ids.length} 条任务记录？\n只删记录，网盘里的文件不受影响。`)) return;
+  const j = await api("/api/transfer/delete-batch", {method:"POST", body: JSON.stringify({ids})});
+  toast(j.ok ? `已删除 ${j.deleted} 条任务` : (j.message || "删除失败"), j.ok);
+  loadTransfer();
 }
 async function deleteJob(id){
   if(!confirm("确定删除这条任务记录？\n只删记录，网盘里的文件不受影响。")) return;
