@@ -11,10 +11,15 @@ import os
 
 SPEC_DIR = os.path.dirname(os.path.abspath(SPEC))
 APP_DIR = os.path.join(SPEC_DIR, "app")
+# 应用把依赖 vendored 在 app/vendor/（main.py 运行时才把它插进 sys.path），
+# PyInstaller 分析 hidden imports 时不会套用那次 sys.path 改动，
+# 所以必须把 vendor 也放进 pathex，否则 flask/jinja2/werkzeug 等打不进去，
+# exe 启动即报 ModuleNotFoundError（2026-12-07 首跑实证）。
+VENDOR_DIR = os.path.join(APP_DIR, "vendor")
 
 a = Analysis(
     [os.path.join(SPEC_DIR, "run_exe.py")],
-    pathex=[SPEC_DIR],
+    pathex=[SPEC_DIR, VENDOR_DIR],
     binaries=[],
     datas=[
         (os.path.join(APP_DIR, "templates"), "app/templates"),
