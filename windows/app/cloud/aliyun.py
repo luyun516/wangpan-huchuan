@@ -13,6 +13,7 @@
 import base64
 import hashlib
 import json
+import re
 import secrets
 import time
 import uuid
@@ -923,3 +924,301 @@ def poll_qr_login(sess):
         return {"status": "expired", "message": "二维码已过期，请点刷新重新获取"}
     return {"status": "failed",
             "message": f"扫码失败（qrCodeStatus={status or '未知'}），请刷新重新获取"}
+
+# ---------------------------------------------------------------------------
+# 分享直传（匿名分享协议，无需登录本盘）
+#
+# 协议来源（2026-12-08 实测确认）：
+#   * 取分享 token：POST api.aliyundrive.com/v2/share_link/get_share_token，
+#     body {"share_id", "share_pwd"}，无需 Authorization（CatVod Ali.java
+#     getShareToken；OpenList aliyundrive_share/util.go）。
+#   * 取分享根内容：POST api.aliyundrive.com/adrive/v3/share_link/
+#     get_share_by_anonymous，body {"share_id"}，返回 file_infos[]；
+#     其中唯一一个 folder 即分享根目录，其 file_id 作列表 parent。
+#   * 列文件：POST api.aliyundrive.com/adrive/v3/file/list，body
+#     {limit, share_id, parent_file_id, order_by, order_direction, marker}，
+#     请求头只需 x-share-token（+ UA + Referer + X-Canary），无需
+#     Authorization；分页用 next_marker。
+#   * 取直链：POST api.aliyundrive.com/v2/file/get_share_link_download_url，
+#     body {file_id, share_id, expire_sec}，头 x-share-token；返回的
+#     download_url 本身是 302 跳转，这里手动跟一次 Location 得真实 OSS
+#     地址（真实地址支持 Range，见 Ali.java getDownloadUrl）。
+# 注意：本类自带的 _api_raw 会强制带 Authorization 并要求登录，不可复用；
+# 分享方法一律用裸 session.post + 自建头。
+# ---------------------------------------------------------------------------
+
+SHARE_TOKEN_URL = "https://api.aliyundrive.com/v2/share_link/get_share_token"
+SHARE_BY_ANONYMOUS_URL = ("https://api.aliyundrive.com/adrive/v3/share_link/"
+                          "get_share_by_anonymous")
+SHARE_FILE_LIST_URL = "https://api.aliyundrive.com/adrive/v3/file/list"
+SHARE_DOWNLOAD_URL = ("https://api.aliyundrive.com/v2/file/get_share_link_"
+                      "download_url")
+_SHARE_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+             "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+_SHARE_CANARY = "client=web,app=share,version=v2.3.1"
+_SHARE_MAX_DEPTH = 10
+
+
+def _parse_share_passcode(raw):
+    """从分享链接/文案里提取提取码（query 参数优先，其次中文文案）。"""
+    m = re.search(r"[?&](?:pwd|password|share_pwd|passcode|code)=([0-9A-Za-z]{1,8})",
+                  raw or "", re.I)
+    if m:
+        return m.group(1), raw
+    m = re.search(r"(?:提取码|提取密码|访问码|口令|密码)[：:\s]*([0-9A-Za-z]{4,8})",
+                  raw or "")
+    if m:
+        return m.group(1), (raw[:m.start()] + " " + raw[m.end():]).strip()
+    return "", raw
+
+
+def parse_share_id(url):
+    """从阿里分享链接解析出 (share_id, passcode, folder_id)。
+
+    支持：
+      https://www.aliyundrive.com/s/<share_id>
+      https://www.alipan.com/s/<share_id>
+      https://www.aliyundrive.com/s/<share_id>/folder/<file_id>（子目录直链）
+      「链接：https://www.alipan.com/s/xxx 提取码：abcd」整段文案
+    """
+    raw = (url or "").strip()
+    if not raw:
+        raise AliyunError("分享链接不能为空")
+    passcode, raw = _parse_share_passcode(raw)
+    m = re.search(r"/s/([A-Za-z0-9]+)(?:/folder/([A-Za-z0-9]+))?", raw)
+    if not m:
+        raise AliyunError("无法从链接解析阿里分享 id（应为 /s/<id> 形式）")
+    return m.group(1), passcode, m.group(2) or ""
+
+
+# 为保持与夸克驱动的命名习惯一致，也提供类方法入口。
+AliyunClient.parse_share_id = staticmethod(parse_share_id)
+
+
+def _share_headers(share_token=None):
+    h = {
+        "User-Agent": _SHARE_UA,
+        "Referer": "https://www.aliyundrive.com/",
+        "X-Canary": _SHARE_CANARY,
+    }
+    if share_token:
+        h["x-share-token"] = share_token
+    return h
+
+
+def _share_post(self, url, body, share_token=None):
+    """匿名分享 POST：返回解析后的 dict；code 非空即抛错。"""
+    try:
+        resp = self.session.post(url, json=body or {},
+                                 headers=_share_headers(share_token),
+                                 timeout=self.timeout)
+    except requests.RequestException as exc:
+        raise AliyunError("阿里分享接口请求失败：%s" % exc)
+    try:
+        data = resp.json()
+    except ValueError:
+        raise AliyunError("阿里分享接口返回非 JSON（HTTP %s）"
+                          % resp.status_code)
+    if not isinstance(data, dict):
+        raise AliyunError("阿里分享接口返回异常：%r" % (data,))
+    code = str(data.get("code") or "")
+    if code:
+        raise AliyunError("阿里分享接口错误：%s"
+                          % (data.get("message") or code), code, data)
+    if resp.status_code >= 400:
+        raise AliyunError("阿里分享接口返回 HTTP %s" % resp.status_code)
+    return data
+
+
+def share_token(self, share_id, passcode=""):
+    """用 share_id + 提取码换分享 token（匿名，无需登录）。"""
+    data = _share_post(self, SHARE_TOKEN_URL,
+                       {"share_id": share_id, "share_pwd": passcode or ""})
+    token = data.get("share_token") or ""
+    if not token:
+        msg = str(data.get("message") or "")
+        if "pwd" in msg.lower() or "提取码" in msg or "密码" in msg:
+            raise AliyunError("阿里分享提取码不正确或已过期")
+        raise AliyunError("阿里未返回分享 token（分享可能已失效或提取码错误）")
+    return token
+
+
+def share_get_by_anonymous(self, share_id):
+    """取分享根内容，返回 file_infos 列表。"""
+    data = _share_post(self, SHARE_BY_ANONYMOUS_URL, {"share_id": share_id})
+    infos = data.get("file_infos") or []
+    if not infos:
+        raise AliyunError("阿里分享里没有找到文件（分享可能已失效或为空）")
+    return infos
+
+
+def share_list(self, share_id, share_token, parent_file_id, marker=None):
+    """列分享内某一层的一页。返回 (items, next_marker)。"""
+    body = {
+        "limit": 200,
+        "share_id": share_id,
+        "parent_file_id": parent_file_id,
+        "order_by": "name",
+        "order_direction": "ASC",
+    }
+    if marker:
+        body["marker"] = marker
+    data = _share_post(self, SHARE_FILE_LIST_URL, body, share_token)
+    return data.get("items") or [], data.get("next_marker") or ""
+
+
+def _share_list_into(self, share_id, token, parent_file_id, rel_dir, out,
+                     depth):
+    """递归列某一目录下的全部文件进 out（[{fid, name, size, rel_dir}]）。"""
+    if depth > _SHARE_MAX_DEPTH:
+        return
+    marker = None
+    while True:
+        items, marker = self.share_list(share_id, token, parent_file_id,
+                                        marker)
+        for it in items:
+            name = it.get("name") or ""
+            if not name:
+                continue
+            if it.get("type") == "folder":
+                sub = (rel_dir + "/" + name) if rel_dir else name
+                self._share_list_into(share_id, token,
+                                      it.get("file_id") or "",
+                                      sub, out, depth + 1)
+            else:
+                out.append({
+                    "fid": str(it.get("file_id") or ""),
+                    "name": name,
+                    "size": int(it.get("size") or 0),
+                    "rel_dir": rel_dir,
+                    "drive_id": str(it.get("drive_id") or ""),
+                })
+        if not marker:
+            break
+
+
+def share_list_recursive(self, share_id, passcode="", folder_id=""):
+    """递归列出分享内全部文件。返回 [{fid, name, size, rel_dir, drive_id}]。
+
+    folder_id 指定时（链接自带 /folder/<id>）直接从该子目录列起；
+    否则从 parent_file_id="root" 列起：根是唯一一个文件夹时以它为根
+    平铺（不另建一层同名目录），否则根条目本身即文件/文件夹，文件夹
+    再递归。注意：不要用 get_share_by_anonymous 的 file_infos 定根——
+    实测有提取码的分享该接口不返回 file_infos（2026-12-08），而
+    file/list 的 parent="root" 两种分享都能列出根条目。
+    """
+    token = self.share_token(share_id, passcode)
+    out = []
+    if folder_id:
+        self._share_list_into(share_id, token, folder_id, "", out, 0)
+        return out
+    items, _ = self.share_list(share_id, token, "root")
+    if len(items) == 1 and items[0].get("type") == "folder":
+        self._share_list_into(share_id, token,
+                              items[0].get("file_id") or "", "", out, 0)
+        return out
+    for it in items:
+        name = it.get("name") or ""
+        if not name:
+            continue
+        if it.get("type") == "folder":
+            self._share_list_into(share_id, token,
+                                  it.get("file_id") or "", name, out, 0)
+        else:
+            out.append({
+                "fid": str(it.get("file_id") or ""),
+                "name": name,
+                "size": int(it.get("size") or 0),
+                "rel_dir": "",
+                "drive_id": str(it.get("drive_id") or ""),
+            })
+    return out
+
+
+def share_download_url(self, share_id, share_token, file_id, drive_id=""):
+    """免转存取分享文件直链。返回 (url, headers)。
+
+    先调 get_share_link_download_url 拿 download_url（本身是 302），再
+    手动跟一次 Location 得真实 OSS 地址；真实地址带签名、支持 Range，
+    无需再带任何请求头。
+    注意：匿名取链实测被拦——GET get_share_link_download_url 一律返回
+    HTTP 410 空包（api.aliyundrive.com 与 api.alipan.com 两个 host 都
+    试过，2026-12-08）。匿名失败时回退登录态：POST /v2/file/
+    get_download_url（drive_id 取自列表项，Bearer 走 _api），返回的
+    url 带 Referer 头。登录态回退在 VM 里验不了（阿里 refresh token
+    在 NAS 上，不在 VM），标未实测。
+    """
+    anon_err = None
+    try:
+        data = _share_post(self, SHARE_DOWNLOAD_URL,
+                           {"file_id": str(file_id), "share_id": share_id,
+                            "expire_sec": 600}, share_token)
+        url = data.get("download_url") or ""
+        if url:
+            try:
+                r = self.session.get(
+                    url, headers={"User-Agent": _SHARE_UA},
+                    allow_redirects=False, timeout=self.timeout)
+            except requests.RequestException:
+                return url, {}
+            if r.status_code in (301, 302, 303, 307, 308):
+                loc = r.headers.get("Location") or ""
+                if loc:
+                    return loc, {}
+            return url, {}
+    except AliyunError as exc:
+        anon_err = exc
+    if not anon_err:
+        anon_err = AliyunError("阿里分享未返回下载直链（分享可能已失效）")
+    if not drive_id:
+        raise AliyunError(
+            "阿里分享匿名取直链失败（%s）；且分享列表未给出 drive_id，"
+            "无法走登录态回退" % anon_err)
+    try:
+        data = self._api(DOWNLOAD_URL, {
+            "drive_id": drive_id,
+            "file_id": str(file_id),
+            "expire_sec": 14400,
+        })
+    except AliyunError as exc:
+        raise AliyunError(
+            "阿里分享匿名取直链失败（%s），登录态回退也失败：%s"
+            % (anon_err, exc))
+    url = data.get("url") or ""
+    if not url:
+        raise AliyunError(
+            "阿里分享匿名取直链失败（%s），登录态回退未返回 url" % anon_err)
+    return url, {"Referer": "https://www.alipan.com/"}
+
+
+# 把分享方法挂到 AliyunClient 上（与类内方法同名同签名）。
+AliyunClient.share_token = share_token
+AliyunClient.share_get_by_anonymous = share_get_by_anonymous
+AliyunClient.share_list = share_list
+AliyunClient._share_list_into = _share_list_into
+AliyunClient.share_list_recursive = share_list_recursive
+AliyunClient.share_download_url = share_download_url
+
+
+class AliyunShareClient:
+    """阿里分享源适配器：把「分享里的一个文件」伪装成普通源客户端。
+
+    UrlStreamSource 只要求 download_url(fid) 与 open_range(...)，这里用
+    分享凭证（share_id / share_token）实现 download_url，open_range 直
+    接委托给底层 AliyunClient。全程不调转存、不写用户网盘。
+    """
+
+    def __init__(self, client, share_id, share_token, drive_ids=None):
+        self._client = client
+        self.share_id = share_id
+        self.share_token = share_token
+        # fid -> drive_id（列分享时从列表项取到，供登录态回退用）。
+        self._drive_ids = drive_ids or {}
+
+    def download_url(self, fid, name=None, size=None):
+        return self._client.share_download_url(
+            self.share_id, self.share_token, str(fid),
+            self._drive_ids.get(str(fid), ""))
+
+    def open_range(self, url, headers, offset, length, timeout=120):
+        return self._client.open_range(url, headers, offset, length, timeout)

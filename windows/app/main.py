@@ -1108,13 +1108,22 @@ def _prune_jobs():
 # 目标盘，数据只过内存。这样源盘空间再小也不卡脖子（用户夸克只有 10GB，
 # 4K 剧一部 150GB+，先转存根本存不下）。
 #
-# 支持情况（2026-12-05）：
+# 支持情况（2026-12-08）：
 #   quark  ✅ 已实现（免转存取链，见 QuarkClient.share_download_url；
 #          个别分享服务端仍强制先转存，会明确报错，不静默转存）
-#   其余盘（baidu / aliyun / pan115 / pan123 / tianyi189）❌ 未实现：
-#   各盘客户端里根本没有分享接口（无分享 token/列表/取链方法），每盘的
-#   分享协议都要单独调研 + 真机验证，不能凭空编一个。先接夸克，其他盘
-#   用到时再逐盘加，不要谎称支持。
+#   aliyun ✅ 已实现（匿名换 token + 递归列文件；匿名取链实测被拦
+#          HTTP 410，失败时回退登录态取链——登录态回退未实测）
+#   pan115 ✅ 已实现（snap 递归列文件 + proapi share downurl m115
+#          取链；根列表示通，深层子目录曾列出为空、downurl 未实测）
+#   pan123 ✅ 已实现（网页分享 get 接口 + 列表 DownloadUrl 取链；
+#          未实测）
+#   baidu  ✅ 已实现（verify 取 randsk + BDCLND 列文件 + download
+#          取 dlink；verify 实测通，list/download 未实测——手头旧
+#          链接全死）
+#   mobile139 ✅ 已实现（getOutLinkInfoV6 登录态列文件 + coLst 自带
+#          downloadURL 取链；未实测）
+#   其余盘（tianyi189）❌ 未实现：客户端里根本没有分享接口，每盘的
+#   分享协议都要单独调研 + 真机验证，不能凭空编一个。
 # ---------------------------------------------------------------------------
 SHARE_URL_DOMAINS = {
     "quark": ("pan.quark.cn", "drive.quark.cn"),
@@ -1123,14 +1132,12 @@ SHARE_URL_DOMAINS = {
     "pan115": ("115.com", "web.115.com"),
     "pan123": ("123pan.com", "123pan.cn", "www.123pan.com"),
     "tianyi189": ("cloud.189.cn",),
+    "mobile139": ("yun.139.com", "139.com"),
 }
 # 已实现分享直传的源盘（其余的 detect 得出来，但提交时会明确拒绝）
-SHARE_SUPPORTED = ("quark",)
+SHARE_SUPPORTED = ("quark", "aliyun", "pan115", "pan123", "baidu",
+                   "mobile139")
 SHARE_UNSUPPORTED_REASON = {
-    "baidu": "百度分享直传未实现：客户端没有分享接口（无分享 token/列表/取链方法），需单独调研百度分享协议并真机验证",
-    "aliyun": "阿里分享直传未实现：客户端没有分享接口（无分享 token/列表/取链方法），需单独调研阿里分享协议并真机验证",
-    "pan115": "115 分享直传未实现：客户端没有分享接口（无分享 token/列表/取链方法），需单独调研 115 分享协议并真机验证",
-    "pan123": "123 分享直传未实现：客户端没有分享接口（无分享 token/列表/取链方法），需单独调研 123 分享协议并真机验证",
     "tianyi189": "189 分享直传未实现：客户端没有分享接口（无分享 token/列表/取链方法），需单独调研 189 分享协议并真机验证",
 }
 
@@ -1224,7 +1231,35 @@ def submit_transfer_job(src_cloud, fid, name, size, tgt_cloud, target="",
                 share.get("stoken") or "",
                 {str(fid): share.get("fid_token") or ""},
                 passcode=share.get("passcode") or "")
-        else:  # pragma: no cover - 其他盘接上后再补分支
+        elif src_cloud == "aliyun":
+            from .cloud.aliyun import AliyunShareClient
+            src_client = AliyunShareClient(
+                base_client, share.get("share_id") or "",
+                share.get("share_token") or "",
+                share.get("drive_ids") or {})
+        elif src_cloud == "pan115":
+            from .cloud.pan115 import Pan115ShareClient
+            src_client = Pan115ShareClient(
+                cookie=store.get_setting("pan115_cookie", "")
+            ).set_share(share.get("share_code") or "",
+                        share.get("receive_code") or "")
+        elif src_cloud == "pan123":
+            from .cloud.pan123 import Pan123ShareClient
+            src_client = Pan123ShareClient(
+                web_token=store.get_setting("pan123_web_token", "")
+            ).set_share(share.get("share_key") or "",
+                        share.get("share_pwd") or "")
+        elif src_cloud == "baidu":
+            from .cloud.baidu import BaiduShareClient
+            src_client = BaiduShareClient().set_share(
+                share.get("surl") or "", share.get("passcode") or "")
+        elif src_cloud == "mobile139":
+            from .cloud.mobile139 import Mobile139ShareClient
+            src_client = Mobile139ShareClient(
+                authorization=store.get_setting("mobile139_authorization", "")
+            ).set_share(share.get("link_id") or "",
+                        share.get("passcode") or "")
+        else:  # pragma: no cover - SHARE_SUPPORTED 之外的盘前面已拦
             raise ValueError(f"该网盘暂不支持分享直传：{src_cloud}")
     else:
         src_client = make_client(src_cloud, store)
@@ -1235,10 +1270,14 @@ def submit_transfer_job(src_cloud, fid, name, size, tgt_cloud, target="",
                     and j.src_fid == fid and j.tgt_cloud == tgt_cloud \
                     and j.target_id == (target or "") \
                     and j.state in ACTIVE_STATES and not j.cancelled:
-                # 分享任务还要比对分享 pwd_id：不同分享里可能有同名同 fid 的文件
+                # 分享任务还要比对分享标识：不同分享里可能有同名同 fid 的文件
                 if share:
                     old_share = getattr(j, "share", None) or {}
-                    if old_share.get("pwd_id") != share.get("pwd_id"):
+                    old_key = (old_share.get("share_key")
+                               or old_share.get("pwd_id") or "")
+                    new_key = (share.get("share_key")
+                               or share.get("pwd_id") or "")
+                    if old_key != new_key:
                         continue
                 return j
     tgt_name = ""
@@ -1251,7 +1290,8 @@ def submit_transfer_job(src_cloud, fid, name, size, tgt_cloud, target="",
                     target_id=target or "", delete_after=delete_after,
                     rel_dir=rel_dir or "", share=share)
     if share:
-        job.path = f"{src_cloud}_share:{share.get('pwd_id') or ''}:{fid}"
+        share_key = share.get("share_key") or share.get("pwd_id") or ""
+        job.path = f"{src_cloud}_share:{share_key}:{fid}"
     else:
         job.path = f"{src_cloud}:{fid}"
     job.remote_folder = tgt_name
@@ -1560,7 +1600,8 @@ def api_transfer_share_submit():
           "tgt_cloud", "target"?, "passcode"?}。
     delete_after 固定 False（分享里的文件删不掉也不该删），前端不用传。
 
-    目前只支持 quark；其他盘识别出来也会明确拒绝并说明原因。
+    目前支持 quark / aliyun / pan115 / pan123 / baidu / mobile139；
+    其他盘识别出来也会明确拒绝并说明原因。
     每个文件一个任务，进度/断点续传与普通搬运任务一致。
     """
     d = request.get_json(silent=True) or {}
@@ -1573,7 +1614,7 @@ def api_transfer_share_submit():
     if not src_cloud:
         return jsonify({"ok": False,
                         "message": "无法从链接识别是哪个网盘的分享："
-                                   "请粘贴夸克/百度/阿里/115/123/189 的分享链接"}), 400
+                                   "请粘贴夸克/百度/阿里/115/123/139/189 的分享链接"}), 400
     if src_cloud not in SHARE_SUPPORTED:
         return jsonify({"ok": False, "message": SHARE_UNSUPPORTED_REASON.get(
             src_cloud, f"该网盘暂不支持分享直传：{src_cloud}")}), 400
@@ -1582,12 +1623,12 @@ def api_transfer_share_submit():
     if src_cloud == tgt_cloud:
         return jsonify({"ok": False, "message": "源和目标不能是同一个云盘"}), 400
     try:
-        if src_cloud == "quark":
-            return jsonify(_share_submit_quark(
-                share_url, tgt_cloud, target,
-                str(d.get("passcode") or "")))
-        return jsonify({"ok": False,
-                        "message": f"该网盘暂不支持分享直传：{src_cloud}"}), 400
+        handler = SHARE_HANDLERS.get(src_cloud)
+        if handler is None:
+            return jsonify({"ok": False,
+                            "message": f"该网盘暂不支持分享直传：{src_cloud}"}), 400
+        return jsonify(handler(share_url, tgt_cloud, target,
+                               str(d.get("passcode") or "")))
     except Exception as e:
         return jsonify({"ok": False, "message": str(e)})
 
@@ -1653,7 +1694,8 @@ def _share_submit_quark(share_url, tgt_cloud, target, passcode):
                 "skipped": skipped, "skipped_count": len(skipped)}
     jobs = []
     for f in files:
-        share = {"pwd_id": pwd_id, "passcode": code, "stoken": stoken,
+        share = {"share_key": pwd_id, "pwd_id": pwd_id, "passcode": code,
+                 "stoken": stoken,
                  "fid_token": f.get("share_fid_token") or "",
                  "share_url": share_url}
         job = submit_transfer_job(
@@ -1666,6 +1708,209 @@ def _share_submit_quark(share_url, tgt_cloud, target, passcode):
     return {"ok": True, "src_cloud": "quark", "count": len(jobs),
             "jobs": jobs,
             "skipped": skipped, "skipped_count": len(skipped)}
+
+
+def _share_submit_files(src_cloud, tgt_cloud, target, files, share_of):
+    """分享直传通用后半段：目标盘跳过检查 → 每文件一个搬运任务。
+
+    files=[{fid, name, size, rel_dir}]；share_of(f) -> 该文件的 share
+    上下文 dict（含 share_key）。返回与 _share_submit_quark 同形的
+    dict（jobs 为 to_dict() 后的 dict 列表）。
+    """
+    files = [f for f in files
+             if int(f.get("size") or 0) > 0 and str(f.get("fid") or "")]
+    if not files:
+        raise ValueError(f"该{cloud_name(src_cloud)}分享里没有找到文件"
+                         "（分享可能已失效或为空）")
+    skipped = []
+    try:
+        tgt_client = make_client(tgt_cloud, store)
+        base = target or root_id(tgt_cloud)
+        by_dir = {}
+        for f in files:
+            by_dir.setdefault(f.get("rel_dir") or "", []).append(f)
+        present = {}
+        for rel_dir in by_dir:
+            try:
+                parent = (tgt_client.ensure_dir(rel_dir, base)
+                          if rel_dir else base)
+                items = tgt_client.list_all(parent) or []
+            except Exception:
+                continue
+            present[rel_dir] = {
+                ((it.get("name") or ""), int(it.get("size") or 0))
+                for it in items if not it.get("is_dir")}
+        keep = []
+        for f in files:
+            key = (f.get("name") or "", int(f.get("size") or 0))
+            if key in present.get(f.get("rel_dir") or "", set()):
+                skipped.append({"name": f.get("name") or "",
+                                "size": int(f.get("size") or 0),
+                                "rel_dir": f.get("rel_dir") or ""})
+            else:
+                keep.append(f)
+        files = keep
+    except Exception:
+        skipped = []
+    if not files:
+        return {"ok": True, "src_cloud": src_cloud, "count": 0, "jobs": [],
+                "skipped": skipped, "skipped_count": len(skipped)}
+    jobs = []
+    for f in files:
+        job = submit_transfer_job(
+            src_cloud=src_cloud, fid=str(f.get("fid") or ""),
+            name=f.get("name") or "", size=int(f.get("size") or 0),
+            tgt_cloud=tgt_cloud, target=target,
+            delete_after=False, rel_dir=f.get("rel_dir") or "",
+            share=share_of(f))
+        jobs.append(job.to_dict())
+    return {"ok": True, "src_cloud": src_cloud, "count": len(jobs),
+            "jobs": jobs, "skipped": skipped,
+            "skipped_count": len(skipped)}
+
+
+def _share_submit_aliyun(share_url, tgt_cloud, target, passcode):
+    """阿里分享直传：解析分享 → 递归列文件 → 每文件一个搬运任务。
+
+    预检：先换 share_token 再列文件，分享已死在这里就直接报错、零个
+    任务提交。匿名取链实测被拦（HTTP 410），提交后取链时走登录态回退。
+    """
+    from .cloud.aliyun import AliyunClient, AliyunError
+    client = make_client("aliyun", store)
+    try:
+        share_id, url_passcode, folder_id = AliyunClient.parse_share_id(
+            share_url)
+    except AliyunError as e:
+        raise ValueError(f"无法解析阿里分享链接：{e}")
+    code = passcode or url_passcode
+    try:
+        token = client.share_token(share_id, code)
+        files = client.share_list_recursive(share_id, code, folder_id)
+    except AliyunError as e:
+        raise ValueError(f"分享已取消或失效：{e}")
+    drive_ids = {str(f.get("fid") or ""): str(f.get("drive_id") or "")
+                 for f in files if f.get("drive_id")}
+    return _share_submit_files(
+        "aliyun", tgt_cloud, target, files,
+        lambda f: {"share_key": share_id, "share_id": share_id,
+                   "share_token": token, "passcode": code,
+                   "drive_ids": drive_ids, "share_url": share_url})
+
+
+def _share_submit_pan115(share_url, tgt_cloud, target, passcode):
+    """115 分享直传：解析分享 → snap 递归列文件 → 每文件一个搬运任务。
+
+    预检即列文件：分享已死/提取码错在这里就直接报错、零个任务提交。
+    注意：115 深层子目录在实测里曾列出为空（疑似需登录 Cookie），
+    列出为空的子目录会记在 note 里提示，不静默丢文件——本次提交只
+    含实际列到的文件。
+    """
+    from .cloud.pan115 import Pan115Client, Pan115Error, Pan115ShareClient
+    try:
+        share_code, url_code = Pan115Client.parse_share_code(share_url)
+    except Pan115Error as e:
+        raise ValueError(f"无法解析 115 分享链接：{e}")
+    code = passcode or url_code
+    client = Pan115ShareClient(
+        cookie=store.get_setting("pan115_cookie", ""))
+    try:
+        files = client.share_list_recursive(share_code, code)
+    except Pan115Error as e:
+        raise ValueError(f"分享已取消或失效：{e}")
+    out = _share_submit_files(
+        "pan115", tgt_cloud, target, files,
+        lambda f: {"share_key": share_code, "share_code": share_code,
+                   "receive_code": code, "share_url": share_url})
+    if client.empty_dirs:
+        out["note"] = ("115 分享里 %d 个子目录列出为空（深层目录疑似需登录 "
+                       "Cookie 才能列出）：%s；本次只提交了实际列到的文件"
+                       % (len(client.empty_dirs),
+                          "、".join(client.empty_dirs[:5])))
+    return out
+
+
+def _share_submit_pan123(share_url, tgt_cloud, target, passcode):
+    """123 分享直传：解析分享 → 网页分享接口递归列文件 → 每文件一个任务。
+
+    预检即列文件：分享已死/提取码错在这里就直接报错、零个任务提交。
+    取链优先用列表里的 DownloadUrl。
+    """
+    from .cloud.pan123 import Pan123Client, Pan123Error, Pan123ShareClient
+    try:
+        share_key, url_pwd = Pan123Client.parse_share_key(share_url)
+    except Pan123Error as e:
+        raise ValueError(f"无法解析 123 分享链接：{e}")
+    pwd = passcode or url_pwd
+    client = Pan123ShareClient(
+        web_token=store.get_setting("pan123_web_token", ""))
+    try:
+        files = client.share_list_recursive(share_key, pwd)
+    except Pan123Error as e:
+        raise ValueError(f"分享已取消或失效：{e}")
+    return _share_submit_files(
+        "pan123", tgt_cloud, target, files,
+        lambda f: {"share_key": share_key, "share_pwd": pwd,
+                   "share_url": share_url})
+
+
+def _share_submit_baidu(share_url, tgt_cloud, target, passcode):
+    """百度分享直传：解析分享 → verify + 列文件 → 每文件一个搬运任务。
+
+    预检即列文件：分享已死/提取码错在这里就直接报错、零个任务提交。
+    取链用的 sign/timestamp 随列目录缓存，提交后取链时过期会自动重列。
+    """
+    from .cloud.baidu import BaiduClient, BaiduError, BaiduShareClient
+    try:
+        surl, url_passcode = BaiduClient.parse_share_surl(share_url)
+    except BaiduError as e:
+        raise ValueError(f"无法解析百度分享链接：{e}")
+    code = passcode or url_passcode
+    client = BaiduShareClient().set_share(surl, code)
+    try:
+        files = client.share_list_recursive()
+    except BaiduError as e:
+        raise ValueError(f"分享已取消或失效：{e}")
+    return _share_submit_files(
+        "baidu", tgt_cloud, target, files,
+        lambda f: {"share_key": surl, "surl": surl, "passcode": code,
+                   "share_url": share_url})
+
+
+def _share_submit_mobile139(share_url, tgt_cloud, target, passcode):
+    """139 分享直传：解析分享 → 登录态列文件 → 每文件一个搬运任务。
+
+    预检即列文件：分享已死/提取码错/未登录在这里就直接报错、零个任务
+    提交。取链用列分享时 coLst 自带的 downloadURL；列表没给直链的
+    文件提交后取链会失败（不在预检里拦，见驱动注释）。
+    """
+    from .cloud.mobile139 import (Mobile139Client, Mobile139Error,
+                                  Mobile139ShareClient)
+    try:
+        link_id, url_passcode = Mobile139Client.parse_share_link_id(
+            share_url)
+    except Mobile139Error as e:
+        raise ValueError(f"无法解析 139 分享链接：{e}")
+    code = passcode or url_passcode
+    client = Mobile139ShareClient(
+        authorization=store.get_setting("mobile139_authorization", ""))
+    try:
+        files = client.share_list_recursive(link_id, code)
+    except Mobile139Error as e:
+        raise ValueError(f"分享已取消或失效：{e}")
+    return _share_submit_files(
+        "mobile139", tgt_cloud, target, files,
+        lambda f: {"share_key": link_id, "link_id": link_id,
+                   "passcode": code, "share_url": share_url})
+
+
+SHARE_HANDLERS = {
+    "quark": _share_submit_quark,
+    "aliyun": _share_submit_aliyun,
+    "pan115": _share_submit_pan115,
+    "pan123": _share_submit_pan123,
+    "baidu": _share_submit_baidu,
+    "mobile139": _share_submit_mobile139,
+}
 
 
 @app.route("/api/transfer/list", methods=["GET"])

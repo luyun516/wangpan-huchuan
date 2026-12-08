@@ -1619,3 +1619,275 @@ def poll_qr_login(sess):
         return {"status": "confirmed", "message": "扫码登录成功",
                 "credentials": {"pan115_cookie": cookie_str}}
     return {"status": "failed", "message": "二维码已失效（未知状态），请点刷新重新获取"}
+
+# 分享直传（免转存）：115 分享解析与下载
+# 口径：115driver（Go，pkg/driver/share.go）+ 115cli（Python，
+#   cli115/client/general/share.py）
+#   * 列文件：GET https://115cdn.com/webapi/share/snap（115cli 用
+#     https://webapi.115.com/share/snap），query share_code、receive_code、
+#     cid、limit、offset、asc=0、format=json；头 Referer
+#     https://115cdn.com/s/<code>?password=<redacted>。响应 state bool，
+#     data.shareinfo（share_title/share_state/receive_code 等）、
+#     data.count、data.list[]；文件夹项无 fid，只有 cid（目录 id）、pid、
+#     n（名）、fc、s；文件项有 fid、s（大小）、sha、n。根目录 cid="0"。
+#     匿名可通；深层子目录在实测里曾返回空列表（原因未明，见下）。
+#   * 取链：POST https://proapi.115.com/app/share/downurl?t=<unix 秒>，
+#     表单 data 为 m115 加密的 JSON {"share_code","receive_code",
+#     "file_id"}；头 Accept: application/json;charset=UTF-8、UA 必须
+#     是 115 客户端 UA（"Mozilla/5.0 115Browser/27.0.5.7"，非 115 UA
+#     会被服务端替换）；响应 {"data": "<m115 加密 base64>"}，用同一
+#     密钥解密得 {"fid","fn","fs","sha1","url":{"url","client","oss_id",
+#     "ooid"}}。旧的 https://115cdn.com/webapi/share/downurl 自
+#     2026-09 起拒第三方（“当前版本过低”），不要用。
+#   * m115 加解密复用本模块已有的 _m115_rsa_encrypt/_m115_rsa_decrypt
+#     （RSA-1024 固定公钥 + XOR 派生）；注意 Decode 与 Encode 不是
+#     互逆——两者都用公钥指数 E 做模幂，Decode 解的是服务端用私钥
+#     “加密”的响应；本地 Encode→Decode 往返测试必然失败，不是 bug。
+# 实测状态（2026-12-08，真实公开链接 https://115.com/s/swncbsi3348，
+# 密码 eec3，DC 官方游戏 redump 全集）：
+#   * 根列表示通：匿名 snap 返回 state=True, count=1，标题
+#     DC官方游戏redump全集(1422个)(OldmanEmu.net)，顶层文件夹
+#     cid 2340194712986492691；再列该夹得 15 个子夹。
+#   * 子夹列表示异常：snap cid=2344616483378601537（0001-0100）在
+#     115cdn.com 与 webapi.115.com 上都返回 state=True, count=0,
+#     list=[]（两次确认），原因未明（可能是该分享需登录 Cookie 才
+#     能看深层，也可能是分享侧 quirk）；未拿到任何文件 fid，所以
+#     share downurl 全程未实测。
+#   * 另一条公开链接 sw60iwx330g（pwd j8e9）已死（errno 4100009
+#     “链接已失效”）；115 host 从 VM 极不稳定，多次 45–60 秒读超时。
+#   * 115 登录 Cookie 是秘密，绝不能从 NAS 拉到 VM 来测——登录态
+#     路径只能标未实测。本客户端支持传入 cookie（有则带、无则匿名）。
+# ---------------------------------------------------------------------------
+
+_SHARE_SNAP_HOST = "https://115cdn.com"
+_SHARE_UA115 = "Mozilla/5.0 115Browser/27.0.5.7"
+_SHARE_LIST_LIMIT = 1000
+_SHARE_MAX_DEPTH = 10
+
+
+def parse_share_code(url):
+    """从 115 分享链接解析出 (share_code, receive_code)。
+
+    支持 https://115.com/s/<code>；提取码取 ?password=/?pwd= 参数或
+    「提取码：xxxx」文案。
+    """
+    raw = (url or "").strip()
+    if not raw:
+        raise Pan115Error("分享链接不能为空")
+    code = ""
+    m = re.search(r"[?&](?:password|pwd|passcode|code)=([0-9A-Za-z]{1,8})",
+                  raw, re.I)
+    if m:
+        code = m.group(1)
+    else:
+        m = re.search(r"(?:提取码|提取密码|访问码|口令|密码)[：:\s]*([0-9A-Za-z]{4,8})",
+                      raw)
+        if m:
+            code = m.group(1)
+    m = re.search(r"/s/([A-Za-z0-9]+)(?:[?#/ ]|$)", raw)
+    if not m:
+        raise Pan115Error("无法从链接解析 115 分享 code（应为 /s/<code> 形式）")
+    return m.group(1), code
+
+
+# 为保持与阿里驱动的命名习惯一致，也提供类方法入口。
+Pan115Client.parse_share_code = staticmethod(parse_share_code)
+
+
+class Pan115ShareClient:
+    """115 分享源适配器：匿名（可带登录 Cookie）列分享、取直链。
+
+    UrlStreamSource 只要求 download_url(fid) 与 open_range(...)。
+    """
+
+    def __init__(self, cookie="", timeout=60):
+        self.cookie = (cookie or "").strip()
+        self.timeout = timeout
+        self.session = requests.Session()
+        self._share_code = ""
+        self._receive_code = ""
+        # 递归中列出为空的子目录（115 深层目录疑似需登录的已知现象）。
+        self.empty_dirs = []
+
+    def set_share(self, share_code, receive_code=""):
+        """绑定本次要取链的分享（download_url(fid) 时用）。"""
+        self._share_code = share_code
+        self._receive_code = receive_code or ""
+        return self
+
+    def _snap_headers(self, share_code, receive_code):
+        h = {
+            "User-Agent": WEB_UA,
+            "Referer": "https://115cdn.com/s/%s?password=%s"
+                       % (share_code, receive_code or ""),
+        }
+        if self.cookie:
+            h["Cookie"] = self.cookie
+        return h
+
+    def _snap(self, share_code, receive_code, cid, offset=0):
+        """snap 一页。返回 (items, total)。items 为 [{id, name, size, is_dir}]，
+        文件 id 为 fid，目录 id 为 cid。"""
+        params = {
+            "share_code": share_code,
+            "receive_code": receive_code or "",
+            "cid": str(cid or "0"),
+            "limit": str(_SHARE_LIST_LIMIT),
+            "offset": str(offset),
+            "asc": "0",
+            "format": "json",
+        }
+        last_err = None
+        for attempt in range(MAX_ATTEMPTS + 1):
+            try:
+                r = self.session.get(
+                    _SHARE_SNAP_HOST + "/webapi/share/snap", params=params,
+                    headers=self._snap_headers(share_code, receive_code),
+                    timeout=self.timeout)
+            except requests.Timeout as e:
+                last_err = Pan115Error(f"115 分享接口请求超时：{e}")
+            except requests.RequestException as e:
+                last_err = Pan115Error(f"115 分享接口连接失败：{e}")
+            else:
+                try:
+                    j = r.json()
+                except Exception:
+                    raise Pan115Error(
+                        "115 分享接口返回非 JSON（HTTP %s）" % r.status_code)
+                if not isinstance(j, dict):
+                    raise Pan115Error("115 分享接口返回意料之外的内容")
+                if j.get("state") is not True:
+                    err = (j.get("error") or j.get("message") or
+                           j.get("errno") or j.get("code") or "")
+                    raise Pan115Error(
+                        f"115 分享接口返回错误：{err or 'state=false'}")
+                data = j.get("data") or {}
+                total = int(data.get("count") or 0)
+                items = []
+                for f in data.get("list") or []:
+                    if not isinstance(f, dict):
+                        continue
+                    name = str(f.get("n") or "")
+                    if not name:
+                        continue
+                    try:
+                        size = int(f.get("s") or 0)
+                    except (TypeError, ValueError):
+                        size = 0
+                    fid = f.get("fid")
+                    cid2 = f.get("cid")
+                    if fid:
+                        items.append({"id": str(fid), "name": name,
+                                      "size": size, "is_dir": False})
+                    elif cid2:
+                        items.append({"id": str(cid2), "name": name,
+                                      "size": size, "is_dir": True})
+                return items, total
+            if attempt < MAX_ATTEMPTS:
+                time.sleep(1 * (attempt + 1))
+        raise last_err or Pan115Error("115 分享接口请求失败")
+
+    def _share_list_into(self, share_code, receive_code, cid, rel_dir, out,
+                         depth):
+        if depth > _SHARE_MAX_DEPTH:
+            return
+        offset = 0
+        while True:
+            items, total = self._snap(share_code, receive_code, cid, offset)
+            if not items and total == 0 and depth > 0:
+                # 深层子目录列出为空：115 已知现象（疑似需登录），记下来
+                # 供上层提示，不直接当整个分享失效。
+                self.empty_dirs.append(rel_dir or "/")
+            for it in items:
+                if it["is_dir"]:
+                    sub = ((rel_dir + "/" + it["name"]) if rel_dir
+                           else it["name"])
+                    self._share_list_into(share_code, receive_code,
+                                          it["id"], sub, out, depth + 1)
+                else:
+                    out.append({"fid": it["id"], "name": it["name"],
+                                "size": it["size"], "rel_dir": rel_dir})
+            offset += len(items)
+            if not items or offset >= total:
+                break
+
+    def share_list_recursive(self, share_code, receive_code=""):
+        """递归列出分享内全部文件。返回 [{fid, name, size, rel_dir}]。"""
+        self.empty_dirs = []
+        out = []
+        self._share_list_into(share_code, receive_code, "0", "", out, 0)
+        if not out:
+            hint = ""
+            if self.empty_dirs:
+                hint = ("；其中 %d 个子目录列出为空（115 深层目录疑似需登录 "
+                        "Cookie 才能列出，见模块注释）" % len(self.empty_dirs))
+            raise Pan115Error(
+                "115 分享里没有找到文件（分享可能已失效、提取码错误或为空"
+                "%s）" % hint)
+        return out
+
+    def share_download_url(self, share_code, receive_code, file_id):
+        """取分享文件直链。返回 (url, headers)。
+
+        POST proapi.115.com/app/share/downurl，表单 data 为 m115 加密的
+        JSON；响应 data 同样 m115 加密，解密后取 url.url。
+        未实测（实测时未拿到文件 fid）。
+        """
+        payload = json.dumps({
+            "share_code": share_code,
+            "receive_code": receive_code or "",
+            "file_id": str(file_id),
+        }, separators=(",", ":")).encode("utf-8")
+        enc = _m115_rsa_encrypt(payload)
+        headers = {
+            "Accept": "application/json;charset=UTF-8",
+            "User-Agent": _SHARE_UA115,
+            "Referer": REFERER,
+        }
+        if self.cookie:
+            headers["Cookie"] = self.cookie
+        try:
+            r = self.session.post(
+                PROAPI_HOST + "/app/share/downurl",
+                params={"t": str(int(time.time()))},
+                data={"data": enc}, headers=headers, timeout=self.timeout)
+        except requests.RequestException as e:
+            raise Pan115Error(f"115 分享取直链失败：{e}")
+        try:
+            j = r.json()
+        except Exception:
+            raise Pan115Error(
+                "115 分享取直链返回非 JSON（HTTP %s）" % r.status_code)
+        if not isinstance(j, dict) or not j.get("data"):
+            raise Pan115Error(
+                "115 分享取直链失败：%s" % (j.get("error") or j.get("message")
+                                          or "未返回 data"))
+        try:
+            dec = _m115_rsa_decrypt(str(j["data"]))
+            info = json.loads(dec.decode("utf-8"))
+        except Exception as e:
+            raise Pan115Error(f"115 分享取直链解密失败：{e}")
+        url = str(((info.get("url") or {}).get("url")) or "")
+        if not url:
+            raise Pan115Error("115 分享未返回下载直链（分享可能已失效）")
+        return url, {}
+
+    def download_url(self, fid, name=None, size=None):
+        if not self._share_code:
+            raise Pan115Error("115 分享客户端未绑定分享（请先调 set_share）")
+        return self.share_download_url(self._share_code, self._receive_code,
+                                       str(fid))
+
+    def open_range(self, url, headers, offset, length, timeout=120):
+        """按 Range 取一段字节；失败抛 Pan115Error。"""
+        h = dict(headers or {})
+        h["Range"] = "bytes=%d-%d" % (offset, offset + length - 1)
+        try:
+            r = self.session.get(url, headers=h, timeout=timeout)
+        except requests.RequestException as e:
+            raise Pan115Error(f"115 分享下载失败：{e}")
+        if r.status_code not in (200, 206):
+            raise Pan115Error(f"115 分享下载失败：HTTP {r.status_code}")
+        if r.status_code == 200 and offset > 0:
+            raise Pan115Error("115 分享直链不支持分段读取（Range）")
+        return r.content

@@ -32,6 +32,7 @@ TODO/未验证（已取源码里没有这些定义，见文末说明）：
 import hashlib
 import json
 import posixpath
+import re
 import time
 import uuid
 
@@ -1129,3 +1130,330 @@ def poll_qr_login(sess):
         return {"status": "confirmed", "message": "扫码登录成功",
                 "credentials": creds}
     return {"status": "waiting", "message": "等待扫码…"}
+
+
+# ---------------------------------------------------------------------------
+# 分享直传（免转存）：百度网盘分享解析与下载
+# 口径：baiduwp-php API 文档（DeepWiki）+ 本仓 pansou-pilot 的
+#   checkBaidu（src/service/check_service.go，生产在用的核链逻辑）
+#   * 取 shareid/uk：GET https://pan.baidu.com/s/<surl>，页内
+#     window.yunData 里 shareid / share_uk；标题“链接不存在”即死链。
+#   * 验码：POST https://pan.baidu.com/share/verify?shareid=&uk=，
+#     表单 {pwd, vcode:"", vcode_str:""}，Referer 为 init 页；
+#     errno 0 返回 randsk，-9/-12 为提取码错误或缺失。randsk 作
+#     BDCLND Cookie 用（不是 sekey 参数——sekey 参数走不通，实测）。
+#   * 列文件：GET https://pan.baidu.com/share/list?web=1&page=1&num=100
+#     &order=time&desc=1&showempty=0&shorturl=<surl>&root=1&clienttype=0，
+#     头 Cookie: BDCLND=<randsk>、Referer 为分享页；响应 list[]
+#     （server_filename/fs_id/isdir/size/path）与 sign/timestamp
+#     （sign 有效期约 5 分钟）。子目录改用 dir=<完整路径>（baiduwp-php
+#     的 /parse/list 同款参数——未实测）。
+#   * 取直链：GET https://pan.baidu.com/share/download?shareid=&uk=
+#     &fid_list=[fs_id]&sign=&timestamp=&sekey=<randsk>&channel=chunlei
+#     &clienttype=12&app_id=250528&bdstoken=&logid=，302 Location 即
+#     dlink（或 JSON 里 dlink）。sign/timestamp 取文件所在目录那次
+#     list 的响应；过期（>4 分钟）时重列该目录刷新。
+# 实测状态（2026-12-08）：
+#   * verify 通：两条真实链接（1-3T82ScmmHORlxNCzBiDxQ 密码 yyds、
+#     1OXzjUIG6tvGwC4YxD3EOAg 密码 8888）均返回 errno 0 + randsk。
+#   * list 未通：第一条 list 返回 errno 2 / 140“啊哦，链接出错了”，
+#     第二条 errno -21“来晚啦，该分享已被取消”；另三条旧链接标题
+#     直接是“链接不存在”（errno 140）。结论：手头旧链接全死，无
+#     一条活分享可验 list/download；本节按 pansou 生产核链逻辑 +
+#     baiduwp-php 文档实现 + 单元测试 mock，list/download 标未实测。
+#   * errno 映射（pansou）：-9/-12=提取码错误或缺失；-7/105/115/
+#     117/145=链接失效；-21=分享已被取消。
+# ---------------------------------------------------------------------------
+
+_SHARE_LIST_NUM = 100
+_SHARE_MAX_DEPTH = 10
+_SHARE_SIGN_TTL = 240  # sign 约 5 分钟有效，4 分钟后重列刷新
+
+
+def parse_share_surl(url):
+    """从百度分享链接解析出 (surl, passcode)。
+
+    支持 https://pan.baidu.com/s/1-XXXX（带 1- 前缀）与 /s/1XXXX；
+    提取码取 ?pwd= 参数或「提取码：xxxx」文案。
+    """
+    raw = (url or "").strip()
+    if not raw:
+        raise BaiduError("分享链接不能为空")
+    passcode = ""
+    m = re.search(r"[?&](?:pwd|password|passcode|code)=([0-9A-Za-z]{1,8})",
+                  raw, re.I)
+    if m:
+        passcode = m.group(1)
+    else:
+        m = re.search(r"(?:提取码|提取密码|访问码|口令|密码)[：:\s]*([0-9A-Za-z]{4,8})",
+                      raw)
+        if m:
+            passcode = m.group(1)
+    m = re.search(r"/s/([A-Za-z0-9_\-]+)(?:[?#/ ]|$)", raw)
+    if not m:
+        raise BaiduError("无法从链接解析百度分享 surl（应为 /s/<surl> 形式）")
+    return m.group(1), passcode
+
+
+# 为保持与阿里驱动的命名习惯一致，也提供类方法入口。
+BaiduClient.parse_share_surl = staticmethod(parse_share_surl)
+
+
+class BaiduShareClient:
+    """百度分享源适配器：匿名（只靠提取码）列分享、取直链。
+
+    UrlStreamSource 只要求 download_url(fid) 与 open_range(...)。
+    本客户端不依赖百度登录 Cookie；取链用的 sign/timestamp 随列目录
+    缓存，过期自动重列刷新。
+    """
+
+    def __init__(self, timeout=45):
+        self.timeout = timeout
+        self.session = requests.Session()
+        self._surl = ""
+        self._passcode = ""
+        self._shareid = ""
+        self._uk = ""
+        self._randsk = ""
+        # fid -> {"sign", "timestamp", "dir", "ts"}，取链时用。
+        self._meta = {}
+
+    def set_share(self, surl, passcode=""):
+        """绑定本次要取链的分享（download_url(fid) 时用）。"""
+        self._surl = surl
+        self._passcode = passcode or ""
+        self._shareid = ""
+        self._uk = ""
+        self._randsk = ""
+        self._meta = {}
+        return self
+
+    @property
+    def share_url(self):
+        return "https://pan.baidu.com/s/%s" % self._surl
+
+    def _logid(self):
+        return (str(int(time.time() * 1000)) +
+                str(uuid.uuid4().int % 10000000000))
+
+    def _init(self):
+        """取 shareid/uk，验码拿 randsk。已初始化过直接返回。"""
+        if self._randsk or (self._shareid and not self._passcode):
+            return
+        if not self._surl:
+            raise BaiduError("百度分享客户端未绑定分享（请先调 set_share）")
+        try:
+            r = self.session.get(self.share_url,
+                                 headers={"User-Agent": UA},
+                                 timeout=self.timeout)
+        except requests.RequestException as e:
+            raise BaiduError(f"百度分享页请求失败：{e}")
+        if "链接不存在" in r.text or "分享的文件已经被删除" in r.text:
+            raise BaiduError("百度分享链接不存在或已被删除")
+        m = re.search(r'shareid\s*:\s*"(\d+)"', r.text)
+        m2 = re.search(r'share_uk\s*:\s*"(\d+)"', r.text)
+        if not m or not m2:
+            raise BaiduError("百度分享链接无法解析（页面里没有 shareid/uk，"
+                             "链接可能已失效）")
+        self._shareid, self._uk = m.group(1), m2.group(1)
+        if not self._passcode:
+            return
+        init_url = ("https://pan.baidu.com/share/init?surl=%s"
+                    % self._surl[2:] if self._surl.startswith("1-")
+                    else self.share_url)
+        try:
+            r = self.session.post(
+                "https://pan.baidu.com/share/verify",
+                params={"shareid": self._shareid, "uk": self._uk},
+                data={"pwd": self._passcode, "vcode": "", "vcode_str": ""},
+                headers={"Referer": init_url, "User-Agent": UA,
+                         "Content-Type":
+                         "application/x-www-form-urlencoded"},
+                timeout=self.timeout)
+            j = r.json()
+        except requests.RequestException as e:
+            raise BaiduError(f"百度分享验码请求失败：{e}")
+        except ValueError:
+            raise BaiduError("百度分享验码返回非 JSON")
+        errno = j.get("errno")
+        if errno == 0:
+            self._randsk = str(j.get("randsk") or "")
+            if not self._randsk:
+                raise BaiduError("百度分享验码未返回 randsk")
+            return
+        if errno in (-9, -12):
+            raise BaiduError("百度分享提取码错误或缺失")
+        if errno in (-7, 105, 115, 117, 145, -21):
+            raise BaiduError("百度分享链接已失效（errno %s）" % errno)
+        raise BaiduError("百度分享验码失败（errno %s）" % errno)
+
+    def _list_headers(self):
+        h = {
+            "Referer": self.share_url,
+            "User-Agent": UA,
+            "Accept": "application/json, text/plain, */*",
+        }
+        if self._randsk:
+            h["Cookie"] = "BDCLND=" + self._randsk
+        return h
+
+    def share_list_page(self, dir_path="/", page=1):
+        """列分享内某一目录的一页。返回 (items, has_more)。
+
+        items 为 [{fid, name, size, is_dir, path}]；同时缓存本页每个
+        文件的 sign/timestamp（取链用）。
+        """
+        self._init()
+        params = {"web": 1, "page": page, "num": _SHARE_LIST_NUM,
+                  "order": "time", "desc": 1, "showempty": 0,
+                  "shorturl": self._surl, "clienttype": 0}
+        if dir_path in ("/", "", None):
+            params["root"] = 1
+        else:
+            params["dir"] = dir_path
+        try:
+            r = self.session.get("https://pan.baidu.com/share/list",
+                                 params=params,
+                                 headers=self._list_headers(),
+                                 timeout=self.timeout)
+            j = r.json()
+        except requests.RequestException as e:
+            raise BaiduError(f"百度分享列目录失败：{e}")
+        except ValueError:
+            raise BaiduError("百度分享列目录返回非 JSON")
+        errno = j.get("errno")
+        if errno != 0:
+            if errno in (-9, -12):
+                raise BaiduError("百度分享需要提取码或提取码错误")
+            if errno in (-7, 105, 115, 117, 145, -21):
+                raise BaiduError("百度分享链接已失效（errno %s）" % errno)
+            raise BaiduError(
+                "百度分享列目录失败（errno %s）：%s"
+                % (errno, j.get("show_msg") or j.get("errmsg") or ""))
+        sign = str(j.get("sign") or "")
+        timestamp = j.get("timestamp")
+        items = []
+        for f in j.get("list") or []:
+            if not isinstance(f, dict):
+                continue
+            name = str(f.get("server_filename") or "")
+            if not name:
+                continue
+            fid = f.get("fs_id")
+            if fid is None:
+                continue
+            try:
+                size = int(f.get("size") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            is_dir = int(f.get("isdir") or 0) == 1
+            path = str(f.get("path") or "")
+            items.append({"fid": str(fid), "name": name, "size": size,
+                          "is_dir": is_dir, "path": path})
+            if not is_dir and sign:
+                self._meta[str(fid)] = {
+                    "sign": sign, "timestamp": timestamp,
+                    "dir": dir_path, "ts": time.time(),
+                }
+        return items, len(items) >= _SHARE_LIST_NUM
+
+    def _share_list_into(self, dir_path, rel_dir, out, depth):
+        if depth > _SHARE_MAX_DEPTH:
+            return
+        page = 1
+        while True:
+            items, has_more = self.share_list_page(dir_path, page)
+            for it in items:
+                if it["is_dir"]:
+                    sub = ((rel_dir + "/" + it["name"]) if rel_dir
+                           else it["name"])
+                    self._share_list_into(it["path"] or
+                                          ("/" + it["name"]), sub, out,
+                                          depth + 1)
+                else:
+                    out.append({"fid": it["fid"], "name": it["name"],
+                                "size": it["size"], "rel_dir": rel_dir})
+            if not has_more:
+                break
+            page += 1
+
+    def share_list_recursive(self, surl=None, passcode=None):
+        """递归列出分享内全部文件。返回 [{fid, name, size, rel_dir}]。
+
+        surl/passcode 不传时用 set_share 绑定的；传了则重新绑定。
+        """
+        if surl:
+            self.set_share(surl, passcode or "")
+        out = []
+        self._share_list_into("/", "", out, 0)
+        if not out:
+            raise BaiduError("百度分享里没有找到文件（分享可能已失效、"
+                             "提取码错误或为空）")
+        return out
+
+    def share_download_url(self, file_id):
+        """取分享文件直链。返回 (url, headers)。
+
+        GET /share/download，302 Location 即 dlink（或 JSON 里 dlink）。
+        sign/timestamp 用列目录时缓存的；超过 4 分钟重列该目录刷新。
+        未实测（无活分享可验）。
+        """
+        self._init()
+        meta = self._meta.get(str(file_id)) or {}
+        if (not meta.get("sign") or
+                time.time() - float(meta.get("ts") or 0) > _SHARE_SIGN_TTL):
+            # sign 缺失或过期：重列该文件所在目录刷新缓存。
+            self.share_list_page(meta.get("dir") or "/", 1)
+            meta = self._meta.get(str(file_id)) or {}
+        if not meta.get("sign"):
+            raise BaiduError("百度分享取直链失败：没有该文件的 sign"
+                             "（请先列目录）")
+        params = {"shareid": self._shareid, "uk": self._uk,
+                  "fid_list": json.dumps([int(file_id)]),
+                  "sign": meta["sign"], "timestamp": meta["timestamp"],
+                  "sekey": self._randsk, "channel": "chunlei",
+                  "clienttype": 12, "app_id": 250528, "bdstoken": "",
+                  "logid": self._logid()}
+        try:
+            r = self.session.get("https://pan.baidu.com/share/download",
+                                 params=params,
+                                 headers=self._list_headers(),
+                                 timeout=self.timeout,
+                                 allow_redirects=False)
+        except requests.RequestException as e:
+            raise BaiduError(f"百度分享取直链失败：{e}")
+        loc = (r.headers.get("Location") or "").strip()
+        if loc:
+            return loc, {}
+        try:
+            j = r.json()
+        except ValueError:
+            raise BaiduError(
+                "百度分享取直链失败（HTTP %s，无 Location 也无 JSON）"
+                % r.status_code)
+        if isinstance(j, dict):
+            url = str(j.get("dlink") or "")
+            if url:
+                return url, {}
+            raise BaiduError(
+                "百度分享取直链失败（errno %s）：%s"
+                % (j.get("errno"), j.get("show_msg") or j.get("errmsg")
+                   or "未返回 dlink"))
+        raise BaiduError("百度分享取直链失败：返回内容无法解析")
+
+    def download_url(self, fid, name=None, size=None):
+        return self.share_download_url(str(fid))
+
+    def open_range(self, url, headers, offset, length, timeout=120):
+        """按 Range 取一段字节；失败抛 BaiduError。"""
+        h = dict(headers or {})
+        h["Range"] = "bytes=%d-%d" % (offset, offset + length - 1)
+        try:
+            r = self.session.get(url, headers=h, timeout=timeout)
+        except requests.RequestException as e:
+            raise BaiduError(f"百度分享下载失败：{e}")
+        if r.status_code not in (200, 206):
+            raise BaiduError(f"百度分享下载失败：HTTP {r.status_code}")
+        if r.status_code == 200 and offset > 0:
+            raise BaiduError("百度分享直链不支持分段读取（Range）")
+        return r.content

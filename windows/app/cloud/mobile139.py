@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import secrets
 import string
 import threading
@@ -947,3 +948,246 @@ def poll_qr_login(sess):
     if result in _QR_CODE_FAILED:
         return {"status": "failed", "message": f"扫码失败（{result}），请刷新重新获取"}
     return {"status": "waiting", "message": "等待扫码…"}
+
+# 分享直传（免转存）：139 分享解析与下载。
+# 口径：139cas yun139/share.py（casgen 明文 V6 协议）+ OpenList 139 驱动
+# 的 ShareContent 类型。列文件 POST getOutLinkInfoV6（见 _share_post），
+# 成功判定 code in (0, "0", None)，分页 1 起始每页 200，caLst 子目录、
+# coLst 文件，翻页总数优先 caLength+coLength，瞬时码 200000400 重试 3 次。
+# 取链：没有核实到的直传取链端点，不编造；用 coLst 自带的 downloadURL，
+# 没给则干净失败。分享解析必须登录态，匿名不行。
+# 实测状态（2026-12-08）：未实测。VM 里没有 139 token（在 NAS 上），
+# 且分享解析本身就需要登录态，VM 无法验证；按 139cas 源码实现 + 单元
+# 测试 mock。
+_SHARE_HOST_139 = "https://share-kd-njs.yun.139.com"
+_SHARE_HEADERS_139 = {
+    "caller": "web",
+    "x-m4c-caller": "PC",
+    "mcloud-client": "10701",
+    "mcloud-version": "7.17.2",
+    "mcloud-channel": "1000101",
+    "Content-Type": "application/json",
+}
+_SHARE_PAGE_SIZE_139 = 200
+_SHARE_MAX_DEPTH_139 = 10
+_TRANSIENT_SHARE_CODES_139 = {"200000400", "NETWORK"}
+
+
+def parse_share_link_id(text):
+    """从 139 分享链接/文案解析出 (link_id, passcode)。"""
+    raw = (text or "").strip()
+    if not raw:
+        raise Mobile139Error("分享链接不能为空")
+    passcode = ""
+    m = re.search(r"[?&](?:pwd|code|passwd|password)=([A-Za-z0-9]{3,8})",
+                  raw, re.I)
+    if m:
+        passcode = m.group(1)
+    else:
+        m = re.search(
+            r"(?:提取码|提取密码|访问码|口令|密码)[：:\s]*([A-Za-z0-9]{3,8})",
+            raw)
+        if m:
+            passcode = m.group(1)
+    m = (re.search(r"/w/i/([A-Za-z0-9_\-]+)", raw) or
+         re.search(r"/i/([A-Za-z0-9_\-]+)", raw))
+    if not m:
+        raise Mobile139Error("无法从链接解析 139 分享 id")
+    return m.group(1), passcode
+
+
+# 为保持与阿里驱动的命名习惯一致，也提供类方法入口。
+Mobile139Client.parse_share_link_id = staticmethod(parse_share_link_id)
+
+
+class Mobile139ShareClient:
+    """139 分享源适配器：登录态列分享，用 coLst 自带的 downloadURL 取链。
+
+    UrlStreamSource 只要求 download_url(fid) 与 open_range(...)。
+    必须用本盘登录 token（Mobile139Client.authorization），匿名不行。
+    """
+
+    def __init__(self, authorization="", timeout=60):
+        self.authorization = (authorization or "").strip()
+        self.timeout = timeout
+        self.session = requests.Session()
+        self._link_id = ""
+        self._passcode = ""
+        # fid -> downloadURL（列分享时缓存）。
+        self._dl = {}
+        # fid -> rel_dir（供上层排查重建用）。
+        self._dirs = {}
+
+    def set_share(self, link_id, passcode=""):
+        """绑定本次要取链的分享（download_url(fid) 时用）。"""
+        self._link_id = link_id
+        self._passcode = passcode or ""
+        return self
+
+    @property
+    def _account(self):
+        """分享接口 account 字段：手机号，从 authorization 里拆。"""
+        try:
+            return Mobile139Client(
+                authorization=self.authorization).account_name()
+        except Exception:
+            return ""
+
+    def _share_post(self, body):
+        """POST 到分享接口，返回 data 层；失败抛 Mobile139Error。"""
+        if not self.authorization:
+            raise Mobile139AuthExpired(
+                "139 分享解析需要登录态：尚未填写 139 云盘 Authorization")
+        headers = dict(_SHARE_HEADERS_139)
+        headers["Authorization"] = "Basic " + self.authorization
+        last_err = None
+        for attempt in range(3):
+            try:
+                resp = self.session.post(
+                    _SHARE_HOST_139 + "/yun-share/richlifeApp/devapp/"
+                    "IOutLink/getOutLinkInfoV6",
+                    json=body, headers=headers, timeout=self.timeout)
+            except requests.RequestException as e:
+                last_err = Mobile139Error(f"139 分享接口请求失败：{e}")
+                if attempt < 2:
+                    time.sleep(1 + attempt)
+                    continue
+                raise last_err
+            try:
+                data = resp.json()
+            except ValueError:
+                raise Mobile139Error(
+                    "139 分享接口返回非 JSON（HTTP %s）" % resp.status_code)
+            code = data.get("code")
+            if code not in (0, "0", None):
+                desc = (data.get("desc") or data.get("message") or
+                        data.get("msg") or "未知错误")
+                err = Mobile139Error(
+                    f"139 分享接口错误 [{code}]：{desc}")
+                if str(code) in _TRANSIENT_SHARE_CODES_139 and attempt < 2:
+                    last_err = err
+                    time.sleep(1 + attempt)
+                    continue
+                raise err
+            return data.get("data", data) or {}
+        raise last_err  # pragma: no cover - 循环内必 return 或 raise
+
+    def share_list_page(self, link_id, passcode, p_ca_id, start=1, end=200):
+        """取分享某目录下的一页。返回 (dirs, files, total)。
+
+        dirs 为 [{id, name}]，files 为 [{fid, name, size, dl_url}]。
+        """
+        data = self._share_post({"getOutLinkInfoReq": {
+            "account": self._account,
+            "linkID": link_id,
+            "passwd": passcode or "",
+            "pCaID": p_ca_id,
+            "caSrt": 0,
+            "coSrt": 0,
+            "srtDr": 1,
+            "bNum": start,
+            "eNum": end,
+        }})
+        dirs = []
+        for d in data.get("caLst") or []:
+            if not isinstance(d, dict):
+                continue
+            sub_id = str(d.get("catalogID") or d.get("caID") or "")
+            sub_name = (d.get("catalogName") or d.get("caName") or
+                        d.get("name") or sub_id)
+            if sub_id:
+                dirs.append({"id": sub_id, "name": str(sub_name)})
+        files = []
+        for f in data.get("coLst") or []:
+            if not isinstance(f, dict):
+                continue
+            name = str(f.get("contentName") or f.get("coName") or "")
+            cid = str(f.get("contentID") or f.get("coID") or "")
+            if not name or not cid:
+                continue
+            try:
+                size = int(f.get("contentSize") or f.get("coSize") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            dl = str(f.get("downloadURL") or f.get("presentURL") or
+                     f.get("cdnDownLoadUrl") or "")
+            if dl:
+                self._dl[cid] = dl
+            files.append({"fid": cid, "name": name, "size": size,
+                          "dl_url": dl})
+        try:
+            ca_len = data.get("caLength")
+            co_len = data.get("coLength")
+            if ca_len is not None and co_len is not None:
+                total = int(ca_len) + int(co_len)
+            else:
+                total = int(data.get("nodNum") or 0)
+        except (TypeError, ValueError):
+            total = 0
+        return dirs, files, total
+
+    def _share_list_into(self, link_id, passcode, p_ca_id, rel_dir, out,
+                         depth, seen):
+        if depth > _SHARE_MAX_DEPTH_139:
+            return
+        if p_ca_id in seen:
+            return
+        seen.add(p_ca_id)
+        start = 1
+        total = None
+        while True:
+            end = start + _SHARE_PAGE_SIZE_139 - 1
+            dirs, files, total = self.share_list_page(
+                link_id, passcode, p_ca_id, start, end)
+            for f in files:
+                self._dirs[f["fid"]] = rel_dir
+                out.append({"fid": f["fid"], "name": f["name"],
+                            "size": f["size"], "rel_dir": rel_dir,
+                            "dl_url": f["dl_url"]})
+            for d in dirs:
+                sub = ((rel_dir + "/" + d["name"]) if rel_dir else d["name"])
+                self._share_list_into(link_id, passcode, d["id"], sub, out,
+                                      depth + 1, seen)
+            if total is not None and start + _SHARE_PAGE_SIZE_139 - 1 < total:
+                start += _SHARE_PAGE_SIZE_139
+                continue
+            break
+
+    def share_list_recursive(self, link_id, passcode=""):
+        """递归列出分享内全部文件。返回 [{fid, name, size, rel_dir, dl_url}]。"""
+        out = []
+        self._share_list_into(link_id, passcode, "root", "", out, 0, set())
+        if not out:
+            raise Mobile139Error("139 分享里没有找到文件（分享可能已失效、"
+                                 "提取码错误或为空）")
+        return out
+
+    def share_download_url(self, file_id):
+        """取分享文件直链。返回 (url, headers)。
+
+        直接用列分享时 coLst 自带的 downloadURL；列表没给时干净失败，
+        不编造接口调用（未核实到直传取链端点）。
+        """
+        url = self._dl.get(str(file_id)) or ""
+        if not url:
+            raise Mobile139Error(
+                "139 分享未返回该文件的下载直链（coLst 里没有 downloadURL），"
+                "无法直传：请确认分享仍有效，或走 139cas 转存入库")
+        return url, {}
+
+    def download_url(self, fid, name=None, size=None):
+        return self.share_download_url(str(fid))
+
+    def open_range(self, url, headers, offset, length, timeout=120):
+        """按 Range 取一段字节；失败抛 Mobile139Error。"""
+        h = dict(headers or {})
+        h["Range"] = "bytes=%d-%d" % (offset, offset + length - 1)
+        try:
+            r = self.session.get(url, headers=h, timeout=timeout)
+        except requests.RequestException as e:
+            raise Mobile139Error(f"139 分享下载失败：{e}")
+        if r.status_code not in (200, 206):
+            raise Mobile139Error(f"139 分享下载失败：HTTP {r.status_code}")
+        if r.status_code == 200 and offset > 0:
+            raise Mobile139Error("139 分享直链不支持分段读取（Range）")
+        return r.content
