@@ -345,7 +345,7 @@ code{background:var(--panel-2);padding:2px 6px;border-radius:5px;font-size:12px}
     </div>
     <div class="card">
       <h3>配置登录 <span class="meta">只用哪个填哪个，凭据只保存在本机 data/app.db 里</span></h3>
-      <p class="hint">三种登录方式：① 粘贴凭据（把浏览器里登录后的 Cookie / 令牌整段复制过来）；② 扫码登录（支持的云盘点「扫码登录」，用手机 App 扫码确认）；③ 短信验证码登录（支持的云盘填手机号收验证码）。三种方式保存的是同一份凭据，过期后重新登录即可。</p>
+      <p class="hint">三种登录方式：① 粘贴凭据（把浏览器里登录后的 Cookie / 令牌整段复制过来）；② 扫码登录（支持的云盘点「扫码登录」，用手机 App 扫码确认）或浏览器登录（139 点「浏览器登录」，在弹出的 139 登录窗口里扫码）；③ 短信验证码登录（支持的云盘填手机号收验证码）。三种方式保存的是同一份凭据，过期后重新登录即可。</p>
       <div id="cloud-cards"><div class="empty">正在读取云盘列表…</div></div>
     </div>
   </section>
@@ -572,7 +572,21 @@ async function setAutoRefreshInterval(v){
 function loginSections(cc){
   const lg = cc.login || {};
   let h = '<div style="margin-top:12px;border-top:1px dashed var(--line);padding-top:10px">';
-  if(lg.qr){
+  if(lg.browser){
+    h += `<div>
+      <div class="row" style="gap:8px">
+        <button class="btn sm" onclick="startBrowser('${cc.key}')">浏览器登录</button>
+        <span class="meta" id="browser-status-${cc.key}"></span>
+      </div>
+      <div id="browser-box-${cc.key}" style="margin-top:10px;display:none;text-align:center">
+        <div id="browser-msg-${cc.key}" class="meta"></div>
+        <div class="row" style="justify-content:center;margin-top:8px">
+          <button class="btn sm ghost" onclick="startBrowser('${cc.key}')">重新打开登录窗口</button>
+          <button class="btn sm ghost" onclick="stopBrowser('${cc.key}')">取消</button>
+        </div>
+      </div>
+    </div>`;
+  } else if(lg.qr){
     h += `<div>
       <div class="row" style="gap:8px">
         <button class="btn sm" onclick="startQr('${cc.key}')">扫码登录</button>
@@ -630,6 +644,10 @@ document.addEventListener("visibilitychange", () => {
     if(_qrStop[key]) continue;
     _qrWakeUp(key);
   }
+  for(const key in _browserSessions){
+    if(_browserStop[key]) continue;
+    _browserWakeUp(key);
+  }
 });
 async function startQr(key){
   stopQr(key);
@@ -684,6 +702,59 @@ async function startQr(key){
 function stopQr(key){
   _qrStop[key] = true;
   if(_qrTimers[key]){ clearInterval(_qrTimers[key]); delete _qrTimers[key]; }
+}
+/* ---------- 139 浏览器登录（Windows 版 pywebview：另开“139 登录”窗口） ---------- */
+let _browserSessions = {}, _browserStop = {}, _browserWake = {}, _browserCtl = {};
+function _browserWakeUp(key){ if(_browserWake[key]){ const f = _browserWake[key]; _browserWake[key] = null; f(); } }
+async function startBrowser(key){
+  stopBrowser(key);
+  const st = $("browser-status-" + key), box = $("browser-box-" + key), msg = $("browser-msg-" + key);
+  if(!st || !box || !msg) return;
+  st.textContent = "正在打开登录窗口…";
+  box.style.display = "";
+  msg.textContent = "正在打开登录窗口…";
+  const j = await api("/api/cloud/" + key + "/browser/start", {method:"POST", body:"{}"});
+  if(!j.ok){ st.textContent = "✗ " + (j.message || "打不开登录窗口"); msg.textContent = ""; return; }
+  _browserSessions[key] = j.session;
+  msg.textContent = "已打开 139 登录窗口，请在新窗口里用 139 App 扫码登录（" + (j.expires_in || 300) + " 秒内有效）";
+  st.textContent = "请在新打开的 139 登录窗口里扫码（" + (j.expires_in || 300) + " 秒内有效）";
+  const deadline = Date.now() + (j.expires_in || 300) * 1000;
+  _browserStop[key] = false;
+  (async () => {
+    while(!_browserStop[key]){
+      const st2 = $("browser-status-" + key);
+      if(!st2){ stopBrowser(key); return; }
+      if(Date.now() > deadline){ stopBrowser(key); st2.textContent = "登录超时，点「重新打开登录窗口」重新开始"; return; }
+      let r;
+      try{
+        const ctl = new AbortController();
+        _browserCtl[key] = ctl;
+        const to = setTimeout(() => ctl.abort(), 30000);
+        const resp = await fetch("/api/cloud/" + key + "/browser/poll", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({session:_browserSessions[key]}), signal: ctl.signal});
+        clearTimeout(to);
+        _browserCtl[key] = null;
+        r = await resp.json().catch(() => ({status:"waiting", message:"响应解析失败，继续等待"}));
+      }catch(e){
+        _browserCtl[key] = null;
+        await new Promise(res => { _browserWake[key] = res; setTimeout(() => { if(_browserWake[key] === res){ _browserWake[key] = null; } res(); }, 1000); });
+        continue;
+      }
+      if(r.status === "confirmed"){ stopBrowser(key); st2.textContent = "✓ " + (r.message || "登录成功"); toast("浏览器登录成功", true); loadClouds(); return; }
+      if(r.status === "expired"){ stopBrowser(key); st2.textContent = "登录超时，点「重新打开登录窗口」重新开始"; return; }
+      if(r.status === "failed"){ stopBrowser(key); st2.textContent = "✗ " + (r.message || "浏览器登录失败"); return; }
+      if(r.status === "scanned"){ st2.textContent = "已扫码，请在手机上确认"; }
+      else { st2.textContent = r.message || "等待扫码…"; }
+      await new Promise(res => { _browserWake[key] = res; setTimeout(() => { if(_browserWake[key] === res){ _browserWake[key] = null; } res(); }, 1000); });
+    }
+  })();
+}
+function stopBrowser(key){
+  _browserStop[key] = true;
+  const sid = _browserSessions[key];
+  delete _browserSessions[key];
+  if(sid){
+    fetch("/api/cloud/" + key + "/browser/stop", {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({session:sid})}).catch(() => {});
+  }
 }
 async function sendSms(key){
   const phoneEl = $("sms-phone-" + key);

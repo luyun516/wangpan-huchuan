@@ -69,17 +69,23 @@ def _gf_mult(a, b):
 
 
 def _aes_key_expand(key):
-    # 16-byte key -> 11 round keys (each 16 bytes)
-    w = [list(key[i:i + 4]) for i in range(0, 16, 4)]
-    for i in range(4, 44):
+    """AES 密钥扩展：16/24/32 字节密钥 -> 轮密钥列表（每轮 16 字节）。
+    16B -> 11 轮密钥（AES-128），24B -> 13（AES-192），32B -> 15（AES-256）。
+    16B 输入下与原实现输出一致。"""
+    nk = len(key) // 4
+    nr = nk + 6
+    w = [list(key[i:i + 4]) for i in range(0, len(key), 4)]
+    for i in range(nk, 4 * (nr + 1)):
         t = list(w[i - 1])
-        if i % 4 == 0:
+        if i % nk == 0:
             t = t[1:] + t[:1]
             t = [_AES_SBOX[b] for b in t]
-            t[0] ^= _AES_RCON[i // 4 - 1]
-        w.append([w[i - 4][j] ^ t[j] for j in range(4)])
+            t[0] ^= _AES_RCON[i // nk - 1]
+        elif nk > 6 and i % nk == 4:
+            t = [_AES_SBOX[b] for b in t]
+        w.append([w[i - nk][j] ^ t[j] for j in range(4)])
     rks = []
-    for r in range(11):
+    for r in range(nr + 1):
         rk = []
         for c in range(4):
             rk.extend(w[r * 4 + c])
@@ -117,8 +123,9 @@ def _inv_mix_columns(s):
 
 def aes_decrypt_block_pure(key, block):
     rks = _aes_key_expand(key)
-    s = _add_round_key(list(block), rks[10])
-    for rnd in range(9, 0, -1):
+    nr = len(rks) - 1
+    s = _add_round_key(list(block), rks[nr])
+    for rnd in range(nr - 1, 0, -1):
         s = _inv_shift_rows(s)
         s = _inv_sub_bytes(s)
         s = _add_round_key(s, rks[rnd])
@@ -126,6 +133,46 @@ def aes_decrypt_block_pure(key, block):
     s = _inv_shift_rows(s)
     s = _inv_sub_bytes(s)
     s = _add_round_key(s, rks[0])
+    return bytes(s)
+
+
+def _shift_rows(s):
+    # 正向 ShiftRows：s[4*c + r] 取自 s[4*((c+r)%4) + r]
+    out = [0] * 16
+    for r in range(4):
+        for c in range(4):
+            out[4 * c + r] = s[4 * ((c + r) % 4) + r]
+    return out
+
+
+def _sub_bytes(s):
+    return [_AES_SBOX[b] for b in s]
+
+
+def _mix_columns(s):
+    out = [0] * 16
+    for c in range(4):
+        col = s[4 * c:4 * c + 4]
+        out[4 * c + 0] = _gf_mult(col[0], 2) ^ _gf_mult(col[1], 3) ^ col[2] ^ col[3]
+        out[4 * c + 1] = col[0] ^ _gf_mult(col[1], 2) ^ _gf_mult(col[2], 3) ^ col[3]
+        out[4 * c + 2] = col[0] ^ col[1] ^ _gf_mult(col[2], 2) ^ _gf_mult(col[3], 3)
+        out[4 * c + 3] = _gf_mult(col[0], 3) ^ col[1] ^ col[2] ^ _gf_mult(col[3], 2)
+    return out
+
+
+def aes_encrypt_block_pure(key, block):
+    """AES 正向加密一个 16 字节块（密钥 16/24/32 字节）。"""
+    rks = _aes_key_expand(key)
+    nr = len(rks) - 1
+    s = _add_round_key(list(block), rks[0])
+    for rnd in range(1, nr):
+        s = _sub_bytes(s)
+        s = _shift_rows(s)
+        s = _mix_columns(s)
+        s = _add_round_key(s, rks[rnd])
+    s = _sub_bytes(s)
+    s = _shift_rows(s)
+    s = _add_round_key(s, rks[nr])
     return bytes(s)
 
 
@@ -146,6 +193,69 @@ def aes_decrypt_ecb_pure(key, cipher_bytes):
 def aes_decrypt_hex(key, hex_str):
     """解密十六进制 AES-128-ECB 密文，返回明文字节串。"""
     return aes_decrypt_ecb_pure(key, bytes.fromhex(hex_str.strip()))
+
+
+# ---------------------------------------------------------------------------
+# AES-CBC / PKCS7（139 新扫码登录协议用；纯标准库）
+# 与 139cas yun139/crypto.py 对齐：外层 AES-CBC(KEY_HEX_1)，
+# 内层 AES-ECB(KEY_HEX_2)。139cas 用 PyCryptodome，这里纯 Python 实现，
+# 不新增依赖。
+# ---------------------------------------------------------------------------
+
+def pkcs7_pad(data, block_size=16):
+    padding = block_size - len(data) % block_size
+    return data + bytes([padding]) * padding
+
+
+def pkcs7_unpad(data):
+    if not data:
+        raise ValueError("pkcs7: data is empty")
+    unpadding = data[-1]
+    if unpadding == 0 or unpadding > 16 or unpadding > len(data):
+        raise ValueError("pkcs7: invalid padding")
+    if data[-unpadding:] != bytes([unpadding]) * unpadding:
+        raise ValueError("pkcs7: invalid padding")
+    return data[:-unpadding]
+
+
+def aes_encrypt_ecb_pure(key, plaintext):
+    """AES-ECB 加密（PKCS7 填充）。"""
+    data = pkcs7_pad(plaintext, 16)
+    out = b""
+    for i in range(0, len(data), 16):
+        out += aes_encrypt_block_pure(key, data[i:i + 16])
+    return out
+
+
+def aes_cbc_encrypt_pure(key, iv, plaintext):
+    """AES-CBC 加密（PKCS7 填充），返回密文。"""
+    if len(iv) != 16:
+        raise ValueError("iv must be 16 bytes")
+    data = pkcs7_pad(plaintext, 16)
+    out = b""
+    prev = iv
+    for i in range(0, len(data), 16):
+        block = bytes(a ^ b for a, b in zip(data[i:i + 16], prev))
+        enc = aes_encrypt_block_pure(key, block)
+        out += enc
+        prev = enc
+    return out
+
+
+def aes_cbc_decrypt_pure(key, iv, ciphertext):
+    """AES-CBC 解密并去 PKCS7 填充。"""
+    if len(iv) != 16:
+        raise ValueError("iv must be 16 bytes")
+    if len(ciphertext) % 16 != 0:
+        raise ValueError("ciphertext length not multiple of 16")
+    out = b""
+    prev = iv
+    for i in range(0, len(ciphertext), 16):
+        block = ciphertext[i:i + 16]
+        dec = aes_decrypt_block_pure(key, block)
+        out += bytes(a ^ b for a, b in zip(dec, prev))
+        prev = block
+    return pkcs7_unpad(out)
 
 
 # ---------------------------------------------------------------------------
@@ -231,6 +341,19 @@ def parse_rsa_public_key_spki(pem_or_b64):
     return int.from_bytes(n_bytes, "big"), int.from_bytes(e_bytes, "big")
 
 
+def _rsa_pkcs1v15_pad(k, data):
+    """PKCS#1 v1.5 加密填充：00 02 PS(非零随机) 00 data。返回 k 字节的 EM。"""
+    ps_len = k - len(data) - 3
+    if ps_len < 8:
+        raise ValueError("RSA 明文过长（密钥 %d 位，最多 %d 字节）"
+                         % (k * 8, k - 11))
+    ps = b""
+    while len(ps) < ps_len:
+        chunk = secrets.token_bytes(ps_len - len(ps))
+        ps += bytes(x for x in chunk if x != 0)
+    return b"\x00\x02" + ps + b"\x00" + data
+
+
 def rsa_pkcs1v15_encrypt(pubkey, plaintext):
     """用 RSA 公钥做 PKCS#1 v1.5 加密，返回 "{RSA}" + hex(ciphertext)。
 
@@ -241,19 +364,26 @@ def rsa_pkcs1v15_encrypt(pubkey, plaintext):
     """
     n, e = parse_rsa_public_key_spki(pubkey)
     k = (n.bit_length() + 7) // 8
-    data = plaintext.encode("utf-8")
-    ps_len = k - len(data) - 3
-    if ps_len < 8:
-        raise ValueError("RSA 明文过长（密钥 %d 位，最多 %d 字节）"
-                         % (k * 8, k - 11))
-    ps = b""
-    while len(ps) < ps_len:
-        chunk = secrets.token_bytes(ps_len - len(ps))
-        ps += bytes(x for x in chunk if x != 0)
-    em = b"\x00\x02" + ps + b"\x00" + data
+    em = _rsa_pkcs1v15_pad(k, plaintext.encode("utf-8"))
     c = pow(int.from_bytes(em, "big"), e, n)
     c_bytes = c.to_bytes(k, "big")
     return "{RSA}" + b64tohex(base64.b64encode(c_bytes).decode("ascii"))
+
+
+def rsa_pkcs1v15_encrypt_b64(pubkey, plaintext):
+    """用 RSA 公钥做 PKCS#1 v1.5 加密，返回 base64(密文)。
+
+    与 JSEncrypt（139 官方网页版 getSecretKey 用的 rsaEncrypt）一致：
+    RSAES-PKCS1-v1_5、输出 base64。139 扫码登录用它把 16 字节会话 AES
+    密钥加密后当 secret（mcloud-skey 头）发给服务端。
+    接受 str 或 bytes 明文。
+    """
+    n, e = parse_rsa_public_key_spki(pubkey)
+    k = (n.bit_length() + 7) // 8
+    data = plaintext.encode("utf-8") if isinstance(plaintext, str) else bytes(plaintext)
+    em = _rsa_pkcs1v15_pad(k, data)
+    c = pow(int.from_bytes(em, "big"), e, n)
+    return base64.b64encode(c.to_bytes(k, "big")).decode("ascii")
 
 
 def sha1_hex(s):

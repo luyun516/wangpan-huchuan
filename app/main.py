@@ -343,10 +343,6 @@ def _qr_start(key):
     if key == "quark":
         from .cloud.quark import start_qr_login
         return start_qr_login()
-    if key == "mobile139":
-        from .cloud.mobile139 import start_qr_login
-        return start_qr_login(
-            device_id_file=os.path.join(VAR_DIR, "qr139_deviceid.txt"))
     if key == "baidu":
         from .cloud.baidu import start_qr_login
         return start_qr_login()
@@ -369,9 +365,6 @@ def _qr_start(key):
 def _qr_poll(key, state):
     if key == "quark":
         from .cloud.quark import poll_qr_login
-        return poll_qr_login(state)
-    if key == "mobile139":
-        from .cloud.mobile139 import poll_qr_login
         return poll_qr_login(state)
     if key == "baidu":
         from .cloud.baidu import poll_qr_login
@@ -531,6 +524,8 @@ def api_cloud_qr_poll(key):
         return _login_confirmed(key, sid, res)
     return jsonify({"ok": status in ("waiting", "scanned"), "status": status,
                     "message": res.get("message") or ""})
+
+
 
 
 @app.route("/api/cloud/<key>/sms/start", methods=["POST"])

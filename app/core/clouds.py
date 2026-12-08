@@ -177,7 +177,7 @@ CLOUDS = {
              "粘贴 139 云盘 Authorization（pc:账号:令牌 的 Base64）", True),
         ],
         "note": "粘贴 139 云盘网页版抓到的 Authorization（整段 Base64，以 pc: 开头解码后）。令牌与 139cas 共用同一份，续期只由 139cas 做，本工具自动同步 139cas 配置里的新令牌、绝不主动续期（避免顶掉 139cas 的登录）；只有 139cas 也没续上、令牌彻底失效时才需重新抓取。",
-        "login": {"qr": True, "qr_note": "", "sms": False, "sms_note": "只有账号+密码+短信二次验证，没有纯手机号短信登录"},
+        "login": {"qr": False, "qr_note": "扫码登录已下线，请粘贴上方 Authorization 登录", "sms": False, "sms_note": "只有账号+密码+短信二次验证，没有纯手机号短信登录"},
     },
     "wopan": {
         "name": "联通云盘",

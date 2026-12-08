@@ -37,7 +37,6 @@ from urllib.parse import quote
 
 import requests
 
-from ..core.crypto_util import aes_decrypt_hex, sha1_hex
 from ..core import resume as resume_core
 from ..core.resume import ResumeExpired
 
@@ -823,131 +822,176 @@ class Mobile139Client:
 
 
 # ---------------------------------------------------------------------------
-# 扫码登录（2026-12-03 新增）
-# 流程见 ~/workspace/qr-research/mobile139.md（2026-11-06 轮询实测通过，
-# 但无人扫码，成功换 token 的路径未验证）：
-#   1. 本地拼二维码内容（无需调接口）：
-#      https://yun.139.com/w/#/qrcLogin?sID=<16 位随机>&dID=<32 位随机设备号>&cType=9
-#      二维码 300 秒过期，刷新 = 换新 sid，deviceId 保持不变。
-#      deviceId 存在 VAR_DIR/qr139_deviceid.txt（调用方传 device_id_file），
-#      不进凭据 store。
-#   2. 每 2 秒 POST https://user-njs.yun.139.com/user/thirdlogin，
-#      头 caller: web，体含 dycpwd=<sid>、secinfo=SHA1("fetion.com.cn:"+sid) 大写。
-#      data 可能是明文 JSON，也可能是 AES-128-ECB 十六进制密文
-#      （密钥 b"qPqDw263XgFgL3u8"，见 core/crypto_util）。
-#      成功：success==true 或 account+token 齐全；
-#      200059549 取消、200059542 过期、200059543/545/546/547 失败，
-#      其余（含未扫时的 9999）= 等待。
-#   3. Authorization = base64("pc:<account>:<token>")，与粘贴流同一 key。
+# 浏览器登录（2026-12-08 新增，替代已下线的扫码登录；2026-12-08 晚改：
+#   NAS 不装浏览器，浏览器登录只做 Windows 版，用现成的 pywebview/WebView2）
+# 思路与 Openlist-139.exe 相同：不自己实现扫码轮询协议，改用真浏览器
+# 打开 139 官方登录页，用户在浏览器里扫码登录，登录成功后从浏览器会话
+# 里取 Authorization。浏览器是 Windows 版自带的 pywebview 独立窗口
+# （Edge WebView2），另开一个“139 登录”窗口，用户在里面扫码；二维码
+# 直接在那个窗口里显示，互传控制台只做轮询和状态展示，不截二维码图。
+# 流程：start_browser_login() 开登录窗口 → 前端轮询
+#   poll_browser_login()：没登上回 waiting，登上了回 confirmed 并带
+#   credentials（与粘贴流同一 key，main.py 存凭据 + 自检）。
+# 凭据提取：evaluate_js 在登录窗口里跑一段 JS，优先
+#   localStorage/sessionStorage 里已是 base64("pc:账号:令牌") 形态的值；
+#   其次 JSON 里的 account + token 拼成 base64("pc:账号:令牌")；
+#   再看 Cookie。值本身只在内存里传，绝不写日志（日志只记来源和长度）。
+# 依赖：Windows 版须有 pywebview（run_exe.py 已用它开主窗口，打包时已收
+#   进 exe）。没装 / 主窗口没跑起来时 start_browser_login() 直接抛干净
+#   的 RuntimeError，不静默失败。
+# 注意：create_window 从 Flask 后台线程调（主线程跑 webview.start() 事件
+#   循环）；pywebview 的 Windows 后端会把创建派到 UI 线程。真机（Windows）
+#   上须实测窗口能弹出、evaluate_js 能取到值；本机只有 mock 测试。
 # ---------------------------------------------------------------------------
 
-_QR_BASE = "https://yun.139.com/w/#/qrcLogin"
-_QR_THIRDLOGIN = "https://user-njs.yun.139.com/user/thirdlogin"
-_QR_AES_KEY = b"qPqDw263XgFgL3u8"
-_QR_EXPIRY_S = 300
-_QR_CODE_CANCEL = "200059549"
-_QR_CODE_EXPIRED = "200059542"
-_QR_CODE_FAILED = {"200059543", "200059545", "200059546", "200059547"}
+_BROWSER139_URL = "https://yun.139.com"
+_BROWSER139_LOGIN_TTL = 300    # 一次浏览器登录会话的上限（秒）
+
+# 在登录窗口里跑的取凭据 JS（evaluate_js 用）。返回 JSON 字符串
+# {"auth": ..., "source": ..., "url": ...}；没登上时 auth 为 ""。
+# 逻辑与之前 Selenium 版的 _browser139_extract_auth 一致，只是跑在
+# WebView 的 JS 里：直接读 localStorage/sessionStorage/Cookie。
+_BROWSER139_EXTRACT_JS = r"""
+(function(){
+  function isPc(s){
+    if(!s || typeof s !== "string") return false;
+    try { var d = atob(s); return d.indexOf("pc:") === 0 && (d.split(":").length >= 3); }
+    catch(e){ return false; }
+  }
+  function fromJson(v){
+    if(!v || v.charAt(0) !== "{") return "";
+    try{
+      var d = JSON.parse(v);
+      if(d && d.account && d.token) return btoa("pc:" + d.account + ":" + d.token);
+      if(d && d.authorization && isPc(d.authorization)) return d.authorization;
+      if(d && d.authToken && isPc(d.authToken)) return d.authToken;
+    }catch(e){}
+    return "";
+  }
+  var auth = "", source = "";
+  var stores = [window.localStorage, window.sessionStorage];
+  for(var i = 0; i < stores.length && !auth; i++){
+    var st = stores[i];
+    try{
+      for(var j = 0; j < st.length; j++){
+        var k = st.key(j), v = st.getItem(k);
+        if(!v) continue;
+        if(isPc(v)){ auth = v; source = (i === 0 ? "localStorage" : "sessionStorage"); break; }
+        var f = fromJson(v);
+        if(f){ auth = f; source = (i === 0 ? "localStorage" : "sessionStorage") + ":json"; break; }
+      }
+    }catch(e){}
+  }
+  if(!auth){
+    var parts = (document.cookie || "").split(";");
+    for(var i = 0; i < parts.length; i++){
+      var c = parts[i].split("=");
+      var v = (c.slice(1).join("=") || "").trim();
+      try { v = decodeURIComponent(v); } catch(e){}
+      if(isPc(v)){ auth = v; source = "cookie"; break; }
+    }
+  }
+  return JSON.stringify({auth: auth, source: source, url: location.href});
+})()
+"""
 
 
-def _qr_random_str(n):
-    alphabet = string.ascii_letters + string.digits
-    return "".join(random.choice(alphabet) for _ in range(n))
-
-
-def _qr_load_device_id(device_id_file):
-    """读/建 32 位设备号。文件损坏或缺失就生成新的并写回（失败也不报错）。"""
-    if device_id_file:
-        try:
-            with open(device_id_file, "r", encoding="utf-8") as f:
-                did = f.read().strip()
-            if len(did) == 32:
-                return did
-        except Exception:
-            pass
-    did = _qr_random_str(32)
-    if device_id_file:
-        try:
-            with open(device_id_file, "w", encoding="utf-8") as f:
-                f.write(did)
-        except Exception:
-            pass
-    return did
-
-
-def start_qr_login(device_id_file=None):
-    """生成一个扫码登录会话。返回 session dict（只放内存，不进 store）。
-
-    含 qr_kind="content" + qr_content（二维码原始 URL，调用方渲染成图）。
-    """
-    sid = _qr_random_str(16)
-    did = _qr_load_device_id(device_id_file)
-    content = f"{_QR_BASE}?sID={sid}&dID={did}&cType=9"
-    return {"kind": "qr", "cloud": "mobile139", "sid": sid, "device_id": did,
-            "qr_kind": "content", "qr_content": content,
-            "expires_in": _QR_EXPIRY_S, "created": time.time()}
-
-
-def _qr_parse_thirdlogin_data(data):
-    """thirdlogin 的 data：明文 JSON 对象，或 AES-128-ECB 十六进制密文。"""
-    if isinstance(data, dict):
-        return data
-    if isinstance(data, str):
-        s = data.strip()
-        if s.startswith("{"):
-            try:
-                return json.loads(s)
-            except Exception:
-                return {}
-        try:
-            pt = aes_decrypt_hex(_QR_AES_KEY, s)
-            return json.loads(pt.decode("utf-8", "ignore"))
-        except Exception:
-            return {}
-    return {}
-
-
-def poll_qr_login(sess):
-    """轮询一次扫码状态。返回 {"status", "message", "credentials"?}。"""
-    if time.time() - sess.get("created", 0) > _QR_EXPIRY_S + 20:
-        return {"status": "expired", "message": "二维码已过期，请点刷新重新获取"}
-    sid = sess["sid"]
-    body = {"msisdn": "", "random": "", "dycpwd": sid, "cpid": 292,
-            "clienttype": 670, "version": "mCloud_4.3.0_536", "pintype": 21,
-            "secinfo": sha1_hex("fetion.com.cn:" + sid), "verType": 2,
-            "loginMode": "0", "extInfo": {"ifOpenAccount": "0"}}
+def _browser139_is_pc_auth(s):
+    """值是不是 base64("pc:账号:令牌") 形态的 139 Authorization。"""
+    if not s or not isinstance(s, str):
+        return False
     try:
-        r = requests.post(
-            _QR_THIRDLOGIN, json=body,
-            headers={"caller": "web",
-                     "Content-Type": "application/json;charset=UTF-8"},
-            timeout=15)
-    except requests.RequestException as e:
-        return {"status": "waiting", "message": f"轮询失败（网络错误），继续等待：{e}"}
-    try:
-        j = r.json()
+        import base64
+        dec = base64.b64decode(s).decode("utf-8", "ignore")
     except Exception:
-        return {"status": "waiting", "message": "轮询返回非 JSON，继续等待"}
-    data = _qr_parse_thirdlogin_data(j.get("data"))
-    if not isinstance(data, dict):
-        data = {}
-    result = str(data.get("result") or j.get("result") or "")
-    if (data.get("success") is True
-            or (data.get("account")
-                and (data.get("token") or data.get("authToken")))):
-        account = str(data.get("account") or "")
-        token = str(data.get("token") or data.get("authToken") or "")
-        auth = base64.b64encode(
-            f"pc:{account}:{token}".encode("utf-8")).decode("ascii")
-        return {"status": "confirmed", "message": "扫码登录成功",
+        return False
+    return dec.startswith("pc:") and len(dec.split(":")) >= 3
+
+
+def _browser139_get_webview():
+    """取 pywebview 模块。没装时抛干净的 RuntimeError。"""
+    try:
+        import webview
+    except Exception:
+        raise RuntimeError(
+            "当前环境没有 pywebview，无法打开 139 登录窗口。"
+            "请用已打包的 Windows 版（自带 WebView2），或粘贴 Authorization 登录")
+    return webview
+
+
+def start_browser_login():
+    """开一个 pywebview 登录窗口（139 官方登录页），返回会话 state。
+
+    没装 pywebview / 开窗失败时抛干净的 RuntimeError。
+    窗口由主线程的 webview.start() 事件循环展示；这里只创建并返回。
+    """
+    webview = _browser139_get_webview()
+    try:
+        win = webview.create_window("139 登录", _BROWSER139_URL,
+                                    width=1000, height=700)
+    except Exception as e:
+        raise RuntimeError("打不开 139 登录窗口：%s" % e)
+    if win is None:
+        raise RuntimeError("打不开 139 登录窗口（pywebview 没有返回窗口）")
+    return {"window": win, "created": time.time()}
+
+
+def _browser139_window_alive(webview, win):
+    """登录窗口还在不在（用户关了窗口就认为登录取消）。"""
+    try:
+        wins = getattr(webview, "windows", None)
+        if wins is not None:
+            return win in list(wins)
+    except Exception:
+        pass
+    return True
+
+
+def poll_browser_login(state):
+    """轮询一次浏览器登录状态。永不抛异常。
+
+    返回 {"status", "message"}；confirmed 时多带 credentials
+    {"mobile139_authorization": <值>}。值只在内存里传，不写日志。
+    """
+    if not state:
+        return {"status": "failed", "message": "登录会话不存在"}
+    win = state.get("window")
+    if win is None:
+        return {"status": "failed", "message": "登录窗口已关闭，请重新点浏览器登录"}
+    if time.time() - float(state.get("created") or 0) > _BROWSER139_LOGIN_TTL:
+        return {"status": "expired", "message": "登录超时，请重新点浏览器登录"}
+    webview = _browser139_get_webview()
+    try:
+        res = win.evaluate_js(_BROWSER139_EXTRACT_JS)
+    except Exception:
+        if not _browser139_window_alive(webview, win):
+            return {"status": "failed",
+                    "message": "登录窗口已关闭，请重新点浏览器登录"}
+        return {"status": "waiting", "message": "等待扫码…"}
+    if not res or not isinstance(res, str):
+        return {"status": "waiting", "message": "等待扫码…"}
+    try:
+        data = json.loads(res)
+    except Exception:
+        return {"status": "waiting", "message": "等待扫码…"}
+    auth = data.get("auth") or ""
+    if auth and _browser139_is_pc_auth(auth):
+        return {"status": "confirmed", "message": "浏览器登录成功",
                 "credentials": {"mobile139_authorization": auth}}
-    if result == _QR_CODE_CANCEL:
-        return {"status": "failed", "message": "已取消扫码（手机上点了取消），请刷新重新获取"}
-    if result == _QR_CODE_EXPIRED:
-        return {"status": "expired", "message": "二维码已过期，请点刷新重新获取"}
-    if result in _QR_CODE_FAILED:
-        return {"status": "failed", "message": f"扫码失败（{result}），请刷新重新获取"}
     return {"status": "waiting", "message": "等待扫码…"}
+
+
+def stop_browser_login(state):
+    """关登录窗口。任何异常都吞掉。"""
+    if not state:
+        return
+    win = state.pop("window", None)
+    if win is not None:
+        try:
+            win.destroy()
+        except Exception:
+            pass
+
 
 # 分享直传（免转存）：139 分享解析与下载。
 # 口径：139cas yun139/share.py（casgen 明文 V6 协议）+ OpenList 139 驱动

@@ -13,6 +13,9 @@
   /api/cloud/<key>/qr/start   扫码登录：取二维码（返回 SVG 或图片）
   /api/cloud/<key>/qr/poll    扫码登录：轮询扫码状态，成功后保存凭据
   /api/cloud/<key>/qr/image   扫码登录：取二维码图片字节（189/百度）
+  /api/cloud/mobile139/browser/start  139 浏览器登录：开 pywebview 登录窗口
+  /api/cloud/mobile139/browser/poll   139 浏览器登录：轮询，成功后保存凭据
+  /api/cloud/mobile139/browser/stop   139 浏览器登录：取消并关登录窗口
   /api/cloud/<key>/sms/start  短信登录：初始化会话（光鸭同时发码）
   /api/cloud/<key>/sms/send   短信登录：发送验证码（189）
   /api/cloud/<key>/sms/verify 短信登录：用验证码登录并保存凭据
@@ -268,16 +271,32 @@ def _login_prune():
         dead = [sid for sid, s in _LOGIN_SESSIONS.items()
                 if now - s.get("created", 0) > _LOGIN_TTL]
         for sid in dead:
-            _LOGIN_SESSIONS.pop(sid, None)
+            s = _LOGIN_SESSIONS.pop(sid, None)
+    for sid in dead:
+        _login_call_drop(s)
 
 
-def _login_new_session(key, kind, state):
+def _login_call_drop(s):
+    """会话丢弃时的清理回调（浏览器登录用来关浏览器、防进程泄漏）。
+    只在丢弃时调一次；回调本身的异常一律吞掉。"""
+    if not s:
+        return
+    fn = s.get("on_drop")
+    if callable(fn):
+        try:
+            fn(s.get("state"))
+        except Exception:
+            pass
+
+
+def _login_new_session(key, kind, state, on_drop=None):
     import uuid
     _login_prune()
     sid = uuid.uuid4().hex
     with _LOGIN_LOCK:
         _LOGIN_SESSIONS[sid] = {"key": key, "kind": kind, "state": state,
                                 "created": time.time(),
+                                "on_drop": on_drop,
                                 # 扫码轮询锁：同一会话一次只跑一个轮询，防止
                                 # 多个轮询同时用同一个 requests.Session 抢确认事件。
                                 "poll_lock": threading.Lock()}
@@ -295,7 +314,8 @@ def _login_get_session(sid, key, kind):
 
 def _login_drop_session(sid):
     with _LOGIN_LOCK:
-        _LOGIN_SESSIONS.pop(sid or "", None)
+        s = _LOGIN_SESSIONS.pop(sid or "", None)
+    _login_call_drop(s)
 
 
 def _login_save_credentials(key, credentials):
@@ -331,10 +351,6 @@ def _qr_start(key):
     if key == "quark":
         from .cloud.quark import start_qr_login
         return start_qr_login()
-    if key == "mobile139":
-        from .cloud.mobile139 import start_qr_login
-        return start_qr_login(
-            device_id_file=os.path.join(VAR_DIR, "qr139_deviceid.txt"))
     if key == "baidu":
         from .cloud.baidu import start_qr_login
         return start_qr_login()
@@ -357,9 +373,6 @@ def _qr_start(key):
 def _qr_poll(key, state):
     if key == "quark":
         from .cloud.quark import poll_qr_login
-        return poll_qr_login(state)
-    if key == "mobile139":
-        from .cloud.mobile139 import poll_qr_login
         return poll_qr_login(state)
     if key == "baidu":
         from .cloud.baidu import poll_qr_login
@@ -520,6 +533,80 @@ def api_cloud_qr_poll(key):
     return jsonify({"ok": status in ("waiting", "scanned"), "status": status,
                     "message": res.get("message") or ""})
 
+
+# ---------------------------------------------------------------------------
+# 139 浏览器登录（2026-12-08 新增，替代已下线的扫码登录；2026-12-08 晚改
+#   为 Windows 版 pywebview：另开一个“139 登录”窗口（Edge WebView2），
+#   用户在里面扫码登录；二维码直接在那个窗口里显示，控制台不截二维码图。
+#   confirmed 时与扫码流一样：保存凭据 + 自检。会话丢弃（过期/失败/
+#   取消）时关登录窗口。
+# ---------------------------------------------------------------------------
+def _browser139_on_drop(state):
+    try:
+        from .cloud.mobile139 import stop_browser_login
+        stop_browser_login(state)
+    except Exception:
+        pass
+
+
+@app.route("/api/cloud/mobile139/browser/start", methods=["POST"])
+def api_cloud_mobile139_browser_start():
+    """139 浏览器登录：开 pywebview 登录窗口（139 官方登录页），返回会话。"""
+    try:
+        from .cloud.mobile139 import start_browser_login
+        state = start_browser_login()
+    except Exception as e:
+        return jsonify({"ok": False, "message": str(e)})
+    sid = _login_new_session("mobile139", "browser", state,
+                             on_drop=_browser139_on_drop)
+    return jsonify({"ok": True, "session": sid,
+                    "expires_in": 300})
+
+
+@app.route("/api/cloud/mobile139/browser/poll", methods=["POST"])
+def api_cloud_mobile139_browser_poll():
+    """139 浏览器登录：轮询一次。confirmed 时保存凭据并自检。"""
+    d = request.get_json(silent=True) or {}
+    sid = d.get("session") or ""
+    s = _login_get_session(sid, "mobile139", "browser")
+    if not s:
+        return jsonify({"ok": False, "status": "expired",
+                        "message": "浏览器登录会话已过期，请重新点浏览器登录"})
+    lock = s.get("poll_lock")
+    if lock is not None and not lock.acquire(blocking=False):
+        return jsonify({"ok": True, "status": "waiting",
+                        "message": "等待扫码…"})
+    try:
+        from .cloud.mobile139 import poll_browser_login
+        res = poll_browser_login(s["state"])
+    except Exception as e:
+        return jsonify({"ok": False, "status": "waiting",
+                        "message": f"轮询异常，继续等待：{e}"})
+    finally:
+        if lock is not None:
+            try:
+                lock.release()
+            except Exception:
+                pass
+    status = res.get("status")
+    if status == "confirmed" and res.get("credentials"):
+        _browser139_on_drop(s["state"])
+        return _login_confirmed("mobile139", sid, res)
+    if status in ("failed", "expired"):
+        _login_drop_session(sid)
+    return jsonify({"ok": status in ("waiting", "scanned"), "status": status,
+                    "message": res.get("message") or ""})
+
+
+@app.route("/api/cloud/mobile139/browser/stop", methods=["POST"])
+def api_cloud_mobile139_browser_stop():
+    """139 浏览器登录：用户取消，关登录窗口、丢会话。"""
+    d = request.get_json(silent=True) or {}
+    sid = d.get("session") or ""
+    s = _login_get_session(sid, "mobile139", "browser")
+    if s:
+        _login_drop_session(sid)
+    return jsonify({"ok": True})
 
 @app.route("/api/cloud/<key>/sms/start", methods=["POST"])
 def api_cloud_sms_start(key):
