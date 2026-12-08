@@ -832,10 +832,14 @@ class Mobile139Client:
 # 流程：start_browser_login() 开登录窗口 → 前端轮询
 #   poll_browser_login()：没登上回 waiting，登上了回 confirmed 并带
 #   credentials（与粘贴流同一 key，main.py 存凭据 + 自检）。
-# 凭据提取：evaluate_js 在登录窗口里跑一段 JS，优先
-#   localStorage/sessionStorage 里已是 base64("pc:账号:令牌") 形态的值；
-#   其次 JSON 里的 account + token 拼成 base64("pc:账号:令牌")；
-#   再看 Cookie。值本身只在内存里传，绝不写日志（日志只记来源和长度）。
+# 凭据提取：evaluate_js 在登录窗口里跑一段 JS，按官方网页版的真实存储
+#   位置取（2026-12-08 晚按 yun.139.com 官方 JS 核实，见
+#   _BROWSER139_EXTRACT_JS 上面的注释）：① window.MCloudVM.$store.state
+#   .auth（authToken + accountPhone）；② Cookie "authorization"（拦截器
+#   写的 "Basic base64(pc:账号:令牌)"，就是要的 Authorization 本身）；
+#   ③ Cookie "auth_token"（原始令牌）+ 手机号拼装；④ qLInfo Cookie；
+#   ⑤ 兜底全量扫 localStorage/sessionStorage/Cookie。
+#   值本身只在内存里传，绝不写日志（日志只记来源和长度）。
 # 依赖：Windows 版须有 pywebview（run_exe.py 已用它开主窗口，打包时已收
 #   进 exe）。没装 / 主窗口没跑起来时 start_browser_login() 直接抛干净
 #   的 RuntimeError，不静默失败。
@@ -849,14 +853,81 @@ _BROWSER139_LOGIN_TTL = 300    # 一次浏览器登录会话的上限（秒）
 
 # 在登录窗口里跑的取凭据 JS（evaluate_js 用）。返回 JSON 字符串
 # {"auth": ..., "source": ..., "url": ...}；没登上时 auth 为 ""。
-# 逻辑与之前 Selenium 版的 _browser139_extract_auth 一致，只是跑在
-# WebView 的 JS 里：直接读 localStorage/sessionStorage/Cookie。
+#
+# 2026-12-08 晚修：用户实测“登上了但抓不到 token”。按 139 官方网页版 JS
+# （yun.139.com/w/static/js/app.bb3a2ae2.js、chunk-3e960ea7.c766f9c8.js，
+# 2026-12-08 当晚下载核实）查到的真实存储位置重写，旧版只扫
+# localStorage/sessionStorage 里 base64("pc:...") 的值，必然抓不到：
+#   * 登录成功后 token 只在三处：① Vue 全局实例 window.MCloudVM.$store
+#     .state.auth（authToken 原始令牌 + accountPhone 手机号；setAuthToken /
+#     setAccountPhone 提交时写入，见 app.js store mutations）；
+#     ② Cookie "authorization"（请求拦截器在第一次鉴权接口调用时写，
+#     值就是 "Basic base64(pc:账号:令牌)"，即互传要的 Authorization 本身；
+#     见 app.js enCodeToken + ua 拦截器）；③ Cookie "auth_token"（原始
+#     令牌，setAuthToken 提交时同步写 Cookie）+ 手机号（Cookie
+#     "ORCHES-I-ACCOUNT-ENCRYPT" 或 localStorage "encryptAccount"，都是
+#     base64(手机号)）。Cookie 名以常量模块 b441 为准：
+#     AUTH_TOKEN="auth_token"，AUTHORIZATION="authorization"，
+#     ACCOUNT_ENCRYPT="ORCHES-I-ACCOUNT-ENCRYPT"。
+#   * localStorage 里只有 simplifyAccount / encryptAccount / loginType，
+#     从没有 token；sessionStorage 也没有。旧版全量扫存储是白扫。
+#   * qLInfo Cookie（JSON，含 authToken）只在 QQBrowser UA 下才写
+#     （handleSetCookie 里 hb() 判 QQBrowser），WebView2 里没有，只作顺带。
+#   * C_TOKEN Cookie（ORCHES-C-TOKEN，AES 加密）只在 UBrowser/IE 下才写，
+#     WebView2 里没有，不走这条路。
+#   * 手机号 + 原始令牌拼装公式与官方一致：
+#     enCodeToken：`pc:${phone}:${token}` 再 Base64，前缀 "Basic "。
+#     原始令牌格式为 竖线分隔 4 段、第 4 段是过期毫秒时间戳（与 139cas
+#     get_expire_time 的解析一致）。
+# 值本身只在内存里传，绝不写日志（日志只记来源和长度）。
 _BROWSER139_EXTRACT_JS = r"""
 (function(){
   function isPc(s){
     if(!s || typeof s !== "string") return false;
     try { var d = atob(s); return d.indexOf("pc:") === 0 && (d.split(":").length >= 3); }
     catch(e){ return false; }
+  }
+  function isRawToken(s){
+    if(!s || typeof s !== "string") return false;
+    var p = s.split("|");
+    return p.length >= 4 && /^[0-9]+$/.test(p[3]);
+  }
+  function trim(s){ return (s || "").replace(/^\s+|\s+$/g, ""); }
+  function stripBasic(s){
+    var t = trim(s);
+    if(t.slice(0, 6).toLowerCase() === "basic ") return trim(t.slice(6));
+    return "";
+  }
+  function decVal(v){
+    if(!v) return "";
+    try { return decodeURIComponent(v); } catch(e){}
+    try { return unescape(v); } catch(e){}
+    return v;
+  }
+  function getCookie(name){
+    var parts = (document.cookie || "").split(";");
+    for(var i = 0; i < parts.length; i++){
+      var c = parts[i], eq = c.indexOf("=");
+      if(eq < 0) continue;
+      if(trim(c.slice(0, eq)) === name) return decVal(trim(c.slice(eq + 1)));
+    }
+    return "";
+  }
+  function lsGet(k){
+    try { return window.localStorage.getItem(k) || ""; } catch(e){ return ""; }
+  }
+  function phoneFromEnc(enc){
+    if(!enc) return "";
+    try {
+      var p = atob(enc);
+      if(/^\d{11}$/.test(p)) return p;
+      if(/^\d{5,20}$/.test(p)) return p;
+    } catch(e){}
+    return "";
+  }
+  function buildPc(phone, token){
+    if(!phone || !token) return "";
+    try { return btoa("pc:" + phone + ":" + token); } catch(e){ return ""; }
   }
   function fromJson(v){
     if(!v || v.charAt(0) !== "{") return "";
@@ -865,30 +936,72 @@ _BROWSER139_EXTRACT_JS = r"""
       if(d && d.account && d.token) return btoa("pc:" + d.account + ":" + d.token);
       if(d && d.authorization && isPc(d.authorization)) return d.authorization;
       if(d && d.authToken && isPc(d.authToken)) return d.authToken;
+      if(d && d.authToken && d.encryptAccount){
+        var ph = phoneFromEnc(d.encryptAccount);
+        if(ph) return buildPc(ph, d.authToken);
+      }
+      if(d && d.authToken && d.account) return buildPc(d.account, d.authToken);
     }catch(e){}
     return "";
   }
   var auth = "", source = "";
-  var stores = [window.localStorage, window.sessionStorage];
-  for(var i = 0; i < stores.length && !auth; i++){
-    var st = stores[i];
-    try{
-      for(var j = 0; j < st.length; j++){
-        var k = st.key(j), v = st.getItem(k);
-        if(!v) continue;
-        if(isPc(v)){ auth = v; source = (i === 0 ? "localStorage" : "sessionStorage"); break; }
-        var f = fromJson(v);
-        if(f){ auth = f; source = (i === 0 ? "localStorage" : "sessionStorage") + ":json"; break; }
-      }
-    }catch(e){}
+  // 1) window.MCloudVM：Vue 全局实例，state.auth 有 authToken + accountPhone
+  try{
+    var vm = window.MCloudVM;
+    var st = vm && vm.$store && vm.$store.state && vm.$store.state.auth;
+    if(st){
+      var tk = st.authToken || "";
+      var ph = st.accountPhone || "";
+      if(!ph) ph = phoneFromEnc(lsGet("encryptAccount"));
+      if(tk && ph){ auth = buildPc(ph, tk); if(auth) source = "MCloudVM"; }
+    }
+  }catch(e){}
+  // 2) authorization Cookie：拦截器写的 "Basic base64(pc:账号:令牌)"
+  if(!auth){
+    var b = getCookie("authorization");
+    var raw = stripBasic(b);
+    if(raw && isPc(raw)){ auth = raw; source = "cookie:authorization"; }
+  }
+  // 3) auth_token Cookie（原始令牌）+ 手机号
+  if(!auth){
+    var tok = getCookie("auth_token");
+    if(tok && isRawToken(tok)){
+      var ph3 = phoneFromEnc(getCookie("ORCHES-I-ACCOUNT-ENCRYPT")) || phoneFromEnc(lsGet("encryptAccount"));
+      if(ph3){ auth = buildPc(ph3, tok); if(auth) source = "cookie:auth_token"; }
+    }
+  }
+  // 4) qLInfo Cookie（JSON，含 authToken；只在 QQBrowser UA 下才写，顺带覆盖）
+  if(!auth){
+    var q = getCookie("qLInfo");
+    if(q){
+      var f = fromJson(q);
+      if(f){ auth = f; source = "cookie:qLInfo"; }
+    }
+  }
+  // 5) 兜底：全量扫 localStorage / sessionStorage / Cookie（旧逻辑保留）
+  if(!auth){
+    var stores = [window.localStorage, window.sessionStorage];
+    for(var i = 0; i < stores.length && !auth; i++){
+      var st2 = stores[i];
+      try{
+        for(var j = 0; j < st2.length; j++){
+          var k = st2.key(j), v = st2.getItem(k);
+          if(!v) continue;
+          if(isPc(v)){ auth = v; source = (i === 0 ? "localStorage" : "sessionStorage"); break; }
+          var f2 = fromJson(v);
+          if(f2){ auth = f2; source = (i === 0 ? "localStorage" : "sessionStorage") + ":json"; break; }
+        }
+      }catch(e){}
+    }
   }
   if(!auth){
     var parts = (document.cookie || "").split(";");
-    for(var i = 0; i < parts.length; i++){
-      var c = parts[i].split("=");
-      var v = (c.slice(1).join("=") || "").trim();
-      try { v = decodeURIComponent(v); } catch(e){}
+    for(var i2 = 0; i2 < parts.length; i2++){
+      var c = parts[i2].split("=");
+      var v = decVal(trim((c.slice(1).join("=") || "")));
       if(isPc(v)){ auth = v; source = "cookie"; break; }
+      var rb = stripBasic(v);
+      if(rb && isPc(rb)){ auth = rb; source = "cookie"; break; }
     }
   }
   return JSON.stringify({auth: auth, source: source, url: location.href});
