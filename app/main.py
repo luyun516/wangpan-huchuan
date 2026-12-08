@@ -34,7 +34,6 @@ import sys
 import threading
 import time
 from datetime import datetime
-from urllib.parse import urlparse
 
 
 def _trim_memory():
@@ -816,12 +815,10 @@ class UploadJob:
         self.target_id = target_id
         self.delete_after = bool(delete_after)
         self.rel_dir = rel_dir
-        # 分享直传任务的源信息：
-        #   {pwd_id, passcode, stoken, fid_token, share_url}
-        #   有它表示源是分享链接（不是自己盘里的文件）：不删源、不记 moved，
-        #   重试/重启恢复时凭 pwd_id + passcode 重新换 stoken（取链时
-        #   QuarkShareClient 会在过期时自动重换）。
-        # 普通搬运任务为 None。
+        # 历史遗留：分享直传（已删除的功能）建出的旧任务才带 share，
+        #   {pwd_id, passcode, stoken, fid_token, share_url}。
+        #   有它表示源曾是分享链接：不删源、不记 moved。
+        #   新任务一律为 None（分享直传入口已删除）。
         self.share = dict(share) if isinstance(share, dict) else None
 
     def update(self, sent: int, total: int, stage: str = ""):
@@ -926,67 +923,6 @@ _job_lock = threading.Lock()
 _upload_sem = threading.Semaphore(3)
 _upload_sem_n = 3
 _upload_sem_lock = threading.Lock()
-
-# ---------------------------------------------------------------------------
-# 分享直传：源云盘分享链接 → 目标云盘（不经过源盘中转）
-#
-# 原理：分享链接里的文件不用先转存到自己网盘，直接拿分享凭证
-# （pwd_id / stoken / share_fid_token）向源盘换下载直链，边下边传到
-# 目标盘，数据只过内存。这样源盘空间再小也不卡脖子（用户夸克只有 10GB，
-# 4K 剧一部 150GB+，先转存根本存不下）。全程不调 save_share、不写源盘。
-#
-# 支持情况（2026-12-08）：
-#   quark  ✅ 已实现（免转存取链，见 QuarkClient.share_download_url；
-#          个别分享服务端仍强制先转存，会明确报错，不静默转存）
-#   aliyun ✅ 已实现（匿名换 token + 递归列文件；匿名取链实测被拦
-#          HTTP 410，失败时回退登录态取链——登录态回退未实测）
-#   pan115 ✅ 已实现（snap 递归列文件 + proapi share downurl m115
-#          取链；根列表示通，深层子目录曾列出为空、downurl 未实测）
-#   pan123 ✅ 已实现（网页分享 get 接口 + 列表 DownloadUrl 取链；
-#          未实测）
-#   baidu  ✅ 已实现（verify 取 randsk + BDCLND 列文件 + download
-#          取 dlink；verify 实测通，list/download 未实测——手头旧
-#          链接全死）
-#   mobile139 ✅ 已实现（getOutLinkInfoV6 登录态列文件 + coLst 自带
-#          downloadURL 取链；未实测）
-#   其余盘（tianyi189）❌ 未实现：客户端里根本没有分享接口，每盘的
-#   分享协议都要单独调研 + 真机验证，不能凭空编一个。
-# ---------------------------------------------------------------------------
-# 已实现分享直传的源盘（其余的 detect 得出来，但提交时会明确拒绝）
-SHARE_SUPPORTED = ("quark", "aliyun", "pan115", "pan123", "baidu",
-                   "mobile139")
-SHARE_UNSUPPORTED = {
-    "tianyi189": "189 分享直传未实现：客户端没有分享接口（无分享 token/列表/取链方法），需单独调研 189 分享协议并真机验证",
-    "wopan": "联通云盘一般作目标盘，不作分享源",
-    "guangya": "光鸭盘已满，只作源不作目标；分享直传未实现",
-}
-
-
-def detect_share_cloud(share_url):
-    """从分享链接域名识别来源云盘。返回 CLOUDS 里的 key，未知返回 None。"""
-    try:
-        host = (urlparse(share_url or "").netloc or "").lower()
-    except Exception:
-        return None
-    host = host.split(":")[0]
-    if host.endswith("quark.cn"):
-        return "quark"
-    if host.endswith("baidu.com"):
-        return "baidu"
-    if host.endswith("aliyundrive.com") or host.endswith("alipan.com"):
-        return "aliyun"
-    if host.endswith("115.com"):
-        return "pan115"
-    if host.endswith("123pan.com") or host.endswith("123pan.cn"):
-        return "pan123"
-    if host.endswith("189.cn"):
-        return "tianyi189"
-    if host.endswith("139.com"):
-        return "mobile139"
-    if host.endswith("wo.cn"):
-        return "wopan"
-    return None
-
 
 def _acquire_upload_slot():
     """按当前并行数取一个上传名额，返回取到的信号量（释放时还给同一个）。"""
@@ -1103,66 +1039,14 @@ def resume_session_key(tgt_cloud, parent_id, name, size):
 
 
 def submit_transfer_job(src_cloud, fid, name, size, tgt_cloud, target="",
-                        delete_after=True, rel_dir="", share=None):
-    """提交一个「源云盘文件 → 目标云盘」搬运任务。
-
-    share: 分享直传上下文 {pwd_id, passcode, stoken, fid_token,
-        share_url}。有它时源是分享链接里的文件：源客户端换成
-        QuarkShareClient（免转存取链，不写源盘），强制不删源
-        （分享里的东西删不掉也不该删）。
-    """
+                        delete_after=True, rel_dir=""):
+    """提交一个「源云盘文件 → 目标云盘」搬运任务。"""
     if src_cloud not in CLOUDS or tgt_cloud not in CLOUDS:
         raise ValueError(f"不支持的云盘组合：{src_cloud} → {tgt_cloud}")
     if src_cloud == tgt_cloud:
         raise ValueError("源和目标不能是同一个云盘")
     size = int(size)
-    share = dict(share) if isinstance(share, dict) and share else None
-    if share:
-        if src_cloud not in SHARE_SUPPORTED:
-            raise ValueError(SHARE_UNSUPPORTED.get(
-                src_cloud, f"该网盘暂不支持分享直传：{src_cloud}"))
-        # 分享直传强制不删源
-        delete_after = False
-        base_client = make_client(src_cloud, store)
-        if src_cloud == "quark":
-            from .cloud.quark import QuarkShareClient
-            src_client = QuarkShareClient(
-                base_client, share.get("pwd_id") or "",
-                share.get("stoken") or "",
-                {str(fid): share.get("fid_token") or ""},
-                passcode=share.get("passcode") or "")
-        elif src_cloud == "aliyun":
-            from .cloud.aliyun import AliyunShareClient
-            src_client = AliyunShareClient(
-                base_client, share.get("share_id") or "",
-                share.get("share_token") or "",
-                share.get("drive_ids") or {})
-        elif src_cloud == "pan115":
-            from .cloud.pan115 import Pan115ShareClient
-            src_client = Pan115ShareClient(
-                cookie=store.get_setting("pan115_cookie", "")
-            ).set_share(share.get("share_code") or "",
-                        share.get("receive_code") or "")
-        elif src_cloud == "pan123":
-            from .cloud.pan123 import Pan123ShareClient
-            src_client = Pan123ShareClient(
-                web_token=store.get_setting("pan123_web_token", "")
-            ).set_share(share.get("share_key") or "",
-                        share.get("share_pwd") or "")
-        elif src_cloud == "baidu":
-            from .cloud.baidu import BaiduShareClient
-            src_client = BaiduShareClient().set_share(
-                share.get("surl") or "", share.get("passcode") or "")
-        elif src_cloud == "mobile139":
-            from .cloud.mobile139 import Mobile139ShareClient
-            src_client = Mobile139ShareClient(
-                authorization=store.get_setting("mobile139_authorization", "")
-            ).set_share(share.get("link_id") or "",
-                        share.get("passcode") or "")
-        else:  # pragma: no cover - SHARE_SUPPORTED 之外的盘前面已拦
-            raise ValueError(f"该网盘暂不支持分享直传：{src_cloud}")
-    else:
-        src_client = make_client(src_cloud, store)
+    src_client = make_client(src_cloud, store)
     tgt_client = make_client(tgt_cloud, store)
     with _job_lock:
         for j in _upload_jobs.values():
@@ -1171,15 +1055,6 @@ def submit_transfer_job(src_cloud, fid, name, size, tgt_cloud, target="",
                     and j.target_id == (target or "") \
                     and getattr(j, "rel_dir", "") == (rel_dir or "") \
                     and j.state in ACTIVE_STATES and not j.cancelled:
-                # 分享任务还要比对分享标识：不同分享里可能有同名同 fid 的文件
-                if share:
-                    old_share = getattr(j, "share", None) or {}
-                    old_key = (old_share.get("share_key")
-                               or old_share.get("pwd_id") or "")
-                    new_key = (share.get("share_key")
-                               or share.get("pwd_id") or "")
-                    if old_key != new_key:
-                        continue
                 return j
     tgt_name = ""
     try:
@@ -1189,12 +1064,8 @@ def submit_transfer_job(src_cloud, fid, name, size, tgt_cloud, target="",
     job = UploadJob(name, size, tgt_name, kind="transfer",
                     src_cloud=src_cloud, tgt_cloud=tgt_cloud, src_fid=fid,
                     target_id=target or "", delete_after=delete_after,
-                    rel_dir=rel_dir or "", share=share)
-    if share:
-        share_key = share.get("share_key") or share.get("pwd_id") or ""
-        job.path = f"{src_cloud}_share:{share_key}:{fid}"
-    else:
-        job.path = f"{src_cloud}:{fid}"
+                    rel_dir=rel_dir or "")
+    job.path = f"{src_cloud}:{fid}"
     job.remote_folder = tgt_name
     with _job_lock:
         _upload_jobs[job.id] = job
@@ -1242,282 +1113,6 @@ def _delete_target_file(tgt_client, fid):
             tgt_client.delete_files(file_ids=[fid])
     except Exception:
         pass
-
-
-def _skip_check_target(tgt_client, tgt_cloud, target, files):
-    """分享提交前：查目标盘里已存在的文件（同名且同大小才算已存在）。
-
-    files=[{name, size, rel_dir}]。返回 (to_transfer, skipped)，
-    skipped=[{name, size, rel_dir}]。目标目录读不到时当作空，不拦截。
-    """
-    parent = target or root_id(tgt_cloud)
-    dirs = {}
-    for f in files:
-        dirs.setdefault(f.get("rel_dir") or "", None)
-    existing = {}
-    for rel in dirs:
-        try:
-            pid = (tgt_client.ensure_dir(rel, parent) or parent) if rel else parent
-            items = tgt_client.list_all(pid) or []
-            existing[rel] = {(it.get("name") or "", int(it.get("size") or 0))
-                             for it in items if not it.get("is_dir")}
-        except Exception:
-            existing[rel] = set()
-    to_transfer, skipped = [], []
-    for f in files:
-        key = (f.get("name") or "", int(f.get("size") or 0))
-        if key in existing.get(f.get("rel_dir") or "", set()):
-            skipped.append(f)
-        else:
-            to_transfer.append(f)
-    return to_transfer, skipped
-
-
-def _submit_quark_share(share_url, passcode, tgt_cloud, target):
-    """夸克分享直传：解析分享 → 递归列文件 → 每文件一个搬运任务。
-
-    预检：先换 stoken 再列文件，分享已死在这里就直接报错、零个任务
-    提交，不会建出空任务。列出的每个文件各一个任务：一集传坏了只影响
-    它自己，其他集继续跑，坏的那集可单独重试。
-    """
-    from .cloud.quark import QuarkClient, QuarkAuthExpired, QuarkError
-    client = make_client("quark", store)
-    pwd_id, url_passcode = QuarkClient.parse_share_pwd_id(share_url)
-    code = (passcode or "") or url_passcode
-    try:
-        stoken = client.share_token(pwd_id, code)
-    except QuarkAuthExpired:
-        raise
-    except QuarkError as e:
-        # 分享已取消/失效/提取码错误 → 预检失败，零任务提交
-        raise ValueError(f"分享已取消或失效：{e}")
-    files = client.share_detail_recursive(pwd_id, stoken)
-    files = [f for f in files
-             if int(f.get("size") or 0) > 0 and str(f.get("fid") or "")]
-    if not files:
-        raise ValueError("该夸克分享里没有找到文件（分享可能已失效或为空）")
-    # 分享死了可续命：目标盘里已有同名且同大小的文件就跳过不重传。
-    # （只认「名 + 大小」都对上：同名不同大小是不同版本，不能跳过。）
-    # 分享传到一半死了，换个新分享链接重提时，已传好的集数直接跳过，
-    # 只传剩下的。跳过检查失败也不拦提交：全量重传，顶多多传几集。
-    skipped = []
-    try:
-        tgt_client = make_client(tgt_cloud, store)
-        to_transfer, skipped = _skip_check_target(tgt_client, tgt_cloud,
-                                                  target or "", files)
-        files = to_transfer
-        skipped = [{"name": s.get("name") or "",
-                    "size": int(s.get("size") or 0),
-                    "rel_dir": s.get("rel_dir") or ""}
-                   for s in skipped]
-    except Exception:
-        skipped = []
-    if not files:
-        # 全跳过了：一个任务也不建，直接告诉用户
-        return {"ok": True, "src_cloud": "quark", "count": 0, "jobs": [],
-                "skipped": skipped, "skipped_count": len(skipped),
-                "total": len(skipped)}
-    jobs = []
-    for f in files:
-        share = {"share_key": pwd_id, "pwd_id": pwd_id, "passcode": code,
-                 "stoken": stoken,
-                 "fid_token": f.get("share_fid_token") or "",
-                 "share_url": share_url}
-        job = submit_transfer_job(
-            src_cloud="quark", fid=str(f.get("fid") or ""),
-            name=f.get("name") or "", size=int(f.get("size") or 0),
-            tgt_cloud=tgt_cloud, target=target,
-            delete_after=False, rel_dir=f.get("rel_dir") or "",
-            share=share)
-        jobs.append(job)
-    return {"ok": True, "src_cloud": "quark", "count": len(jobs),
-            "jobs": jobs, "skipped": skipped,
-            "skipped_count": len(skipped), "total": len(jobs) + len(skipped)}
-
-
-def _submit_share_files(src_cloud, tgt_cloud, target, files, share_of):
-    """分享直传通用后半段：目标盘跳过检查 → 每文件一个搬运任务。
-
-    files=[{fid, name, size, rel_dir}]；share_of(f) -> 该文件的 share
-    上下文 dict（含 share_key）。返回与 _submit_quark_share 同形的 dict。
-    """
-    files = [f for f in files
-             if int(f.get("size") or 0) > 0 and str(f.get("fid") or "")]
-    if not files:
-        raise ValueError(f"该{cloud_name(src_cloud)}分享里没有找到文件"
-                         "（分享可能已失效或为空）")
-    skipped = []
-    try:
-        tgt_client = make_client(tgt_cloud, store)
-        to_transfer, skipped = _skip_check_target(tgt_client, tgt_cloud,
-                                                  target or "", files)
-        files = to_transfer
-        skipped = [{"name": s.get("name") or "",
-                    "size": int(s.get("size") or 0),
-                    "rel_dir": s.get("rel_dir") or ""}
-                   for s in skipped]
-    except Exception:
-        skipped = []
-    if not files:
-        return {"ok": True, "src_cloud": src_cloud, "count": 0, "jobs": [],
-                "skipped": skipped, "skipped_count": len(skipped),
-                "total": len(skipped)}
-    jobs = []
-    for f in files:
-        job = submit_transfer_job(
-            src_cloud=src_cloud, fid=str(f.get("fid") or ""),
-            name=f.get("name") or "", size=int(f.get("size") or 0),
-            tgt_cloud=tgt_cloud, target=target,
-            delete_after=False, rel_dir=f.get("rel_dir") or "",
-            share=share_of(f))
-        jobs.append(job)
-    return {"ok": True, "src_cloud": src_cloud, "count": len(jobs),
-            "jobs": jobs, "skipped": skipped,
-            "skipped_count": len(skipped), "total": len(jobs) + len(skipped)}
-
-
-def _submit_aliyun_share(share_url, passcode, tgt_cloud, target):
-    """阿里分享直传：解析分享 → 递归列文件 → 每文件一个搬运任务。
-
-    预检：先换 share_token 再列文件，分享已死在这里就直接报错、零个
-    任务提交。匿名取链实测被拦（HTTP 410），提交后取链时走登录态回退。
-    """
-    from .cloud.aliyun import AliyunClient, AliyunError
-    client = make_client("aliyun", store)
-    try:
-        share_id, url_passcode, folder_id = AliyunClient.parse_share_id(
-            share_url)
-    except AliyunError as e:
-        raise ValueError(f"无法解析阿里分享链接：{e}")
-    code = (passcode or "") or url_passcode
-    try:
-        token = client.share_token(share_id, code)
-        files = client.share_list_recursive(share_id, code, folder_id)
-    except AliyunError as e:
-        raise ValueError(f"分享已取消或失效：{e}")
-    drive_ids = {str(f.get("fid") or ""): str(f.get("drive_id") or "")
-                 for f in files if f.get("drive_id")}
-    return _submit_share_files(
-        "aliyun", tgt_cloud, target, files,
-        lambda f: {"share_key": share_id, "share_id": share_id,
-                   "share_token": token, "passcode": code,
-                   "drive_ids": drive_ids, "share_url": share_url})
-
-
-def _submit_pan115_share(share_url, passcode, tgt_cloud, target):
-    """115 分享直传：解析分享 → snap 递归列文件 → 每文件一个搬运任务。
-
-    预检即列文件：分享已死/提取码错在这里就直接报错、零个任务提交。
-    注意：115 深层子目录在实测里曾列出为空（疑似需登录 Cookie），
-    列出为空的子目录会记在 note 里提示，不静默丢文件——本次提交只
-    含实际列到的文件。
-    """
-    from .cloud.pan115 import Pan115Client, Pan115Error, Pan115ShareClient
-    try:
-        share_code, url_code = Pan115Client.parse_share_code(share_url)
-    except Pan115Error as e:
-        raise ValueError(f"无法解析 115 分享链接：{e}")
-    code = (passcode or "") or url_code
-    client = Pan115ShareClient(
-        cookie=store.get_setting("pan115_cookie", ""))
-    try:
-        files = client.share_list_recursive(share_code, code)
-    except Pan115Error as e:
-        raise ValueError(f"分享已取消或失效：{e}")
-    out = _submit_share_files(
-        "pan115", tgt_cloud, target, files,
-        lambda f: {"share_key": share_code, "share_code": share_code,
-                   "receive_code": code, "share_url": share_url})
-    if client.empty_dirs:
-        out["note"] = ("115 分享里 %d 个子目录列出为空（深层目录疑似需登录 "
-                       "Cookie 才能列出）：%s；本次只提交了实际列到的文件"
-                       % (len(client.empty_dirs),
-                          "、".join(client.empty_dirs[:5])))
-    return out
-
-
-def _submit_pan123_share(share_url, passcode, tgt_cloud, target):
-    """123 分享直传：解析分享 → 网页分享接口递归列文件 → 每文件一个任务。
-
-    预检即列文件：分享已死/提取码错在这里就直接报错、零个任务提交。
-    取链优先用列表里的 DownloadUrl。
-    """
-    from .cloud.pan123 import Pan123Client, Pan123Error, Pan123ShareClient
-    try:
-        share_key, url_pwd = Pan123Client.parse_share_key(share_url)
-    except Pan123Error as e:
-        raise ValueError(f"无法解析 123 分享链接：{e}")
-    pwd = (passcode or "") or url_pwd
-    client = Pan123ShareClient(
-        web_token=store.get_setting("pan123_web_token", ""))
-    try:
-        files = client.share_list_recursive(share_key, pwd)
-    except Pan123Error as e:
-        raise ValueError(f"分享已取消或失效：{e}")
-    return _submit_share_files(
-        "pan123", tgt_cloud, target, files,
-        lambda f: {"share_key": share_key, "share_pwd": pwd,
-                   "share_url": share_url})
-
-
-def _submit_baidu_share(share_url, passcode, tgt_cloud, target):
-    """百度分享直传：解析分享 → verify + 列文件 → 每文件一个搬运任务。
-
-    预检即列文件：分享已死/提取码错在这里就直接报错、零个任务提交。
-    取链用的 sign/timestamp 随列目录缓存，提交后取链时过期会自动重列。
-    """
-    from .cloud.baidu import BaiduClient, BaiduError, BaiduShareClient
-    try:
-        surl, url_passcode = BaiduClient.parse_share_surl(share_url)
-    except BaiduError as e:
-        raise ValueError(f"无法解析百度分享链接：{e}")
-    code = (passcode or "") or url_passcode
-    client = BaiduShareClient().set_share(surl, code)
-    try:
-        files = client.share_list_recursive()
-    except BaiduError as e:
-        raise ValueError(f"分享已取消或失效：{e}")
-    return _submit_share_files(
-        "baidu", tgt_cloud, target, files,
-        lambda f: {"share_key": surl, "surl": surl, "passcode": code,
-                   "share_url": share_url})
-
-
-def _submit_mobile139_share(share_url, passcode, tgt_cloud, target):
-    """139 分享直传：解析分享 → 登录态列文件 → 每文件一个搬运任务。
-
-    预检即列文件：分享已死/提取码错/未登录在这里就直接报错、零个任务
-    提交。取链用列分享时 coLst 自带的 downloadURL；列表没给直链的
-    文件提交后取链会失败（不在预检里拦，见驱动注释）。
-    """
-    from .cloud.mobile139 import (Mobile139Client, Mobile139Error,
-                                  Mobile139ShareClient)
-    try:
-        link_id, url_passcode = Mobile139Client.parse_share_link_id(
-            share_url)
-    except Mobile139Error as e:
-        raise ValueError(f"无法解析 139 分享链接：{e}")
-    code = (passcode or "") or url_passcode
-    client = Mobile139ShareClient(
-        authorization=store.get_setting("mobile139_authorization", ""))
-    try:
-        files = client.share_list_recursive(link_id, code)
-    except Mobile139Error as e:
-        raise ValueError(f"分享已取消或失效：{e}")
-    return _submit_share_files(
-        "mobile139", tgt_cloud, target, files,
-        lambda f: {"share_key": link_id, "link_id": link_id,
-                   "passcode": code, "share_url": share_url})
-
-
-SHARE_HANDLERS = {
-    "quark": _submit_quark_share,
-    "aliyun": _submit_aliyun_share,
-    "pan115": _submit_pan115_share,
-    "pan123": _submit_pan123_share,
-    "baidu": _submit_baidu_share,
-    "mobile139": _submit_mobile139_share,
-}
 
 
 def _run_transfer_job(job, src_client, tgt_client, fid, size,
@@ -1568,8 +1163,7 @@ def _run_transfer_job(job, src_client, tgt_client, fid, size,
                 _fire_done(job, False, job.message)
                 return
 
-        # 分享任务的 src_client 在 submit_transfer_job 里已经是
-        # QuarkShareClient（免转存取链），这里和普通任务一样直接建流。
+        # 源客户端即登录盘客户端，直接建流。
         source = UrlStreamSource(src_client, fid, size, job.name)
         job.attempts = 1
         # 断点续传：按（目标云，目标目录，文件名，大小）取上次未完成的会话。
@@ -1766,71 +1360,6 @@ def api_route_moved_delete():
 
 # ---------------------------------------------------------------------------
 # 传输列表 API
-# ---------------------------------------------------------------------------
-@app.route("/api/transfer/share_submit", methods=["POST"])
-def api_transfer_share_submit():
-    """分享直传：把分享链接里的文件直接搬到目标盘，不用先存进源盘。
-
-    入参 {share_url, src_cloud?, tgt_cloud, target?, passcode?,
-          delete_after?}。
-    - src_cloud 省略时按分享链接域名识别；与链接域名不符时报错。
-    - delete_after 一律按 False 处理：分享源文件永不删除。
-    - 先预检（解析分享、列出全部文件），分享已取消/失效时直接报错、
-      零任务提交；再按（文件名+大小）跳过目标盘里已存在的文件；
-      剩余文件每文件一个任务，逐集显示进度、各自失败互不影响。
-    - 已实现：quark / aliyun / pan115 / pan123 / baidu / mobile139；
-      189 仍返回未支持的原因。
-    """
-    d = request.get_json(silent=True) or {}
-    share_url = str(d.get("share_url") or "").strip()
-    tgt_cloud = str(d.get("tgt_cloud") or "")
-    target = str(d.get("target") or "")
-    passcode = str(d.get("passcode") or "")
-    if not share_url:
-        return jsonify({"ok": False, "message": "请粘贴分享链接"})
-    if tgt_cloud not in CLOUDS:
-        return jsonify({"ok": False, "message": f"不支持的目标云盘：{tgt_cloud}"})
-    detected = detect_share_cloud(share_url)
-    src_cloud = str(d.get("src_cloud") or "") or detected or ""
-    if not src_cloud:
-        return jsonify({"ok": False,
-                        "message": "无法从链接识别来源云盘，请确认是夸克/百度/阿里/115/123/189 分享链接"})
-    if detected and src_cloud != detected:
-        return jsonify({"ok": False,
-                        "message": f"链接域名对应 {cloud_name(detected)}，"
-                                   f"与指定的来源 {cloud_name(src_cloud)} 不符"})
-    if src_cloud == tgt_cloud:
-        return jsonify({"ok": False, "message": "源和目标不能是同一个云盘"})
-    handler = SHARE_HANDLERS.get(src_cloud)
-    if handler is None:
-        reason = SHARE_UNSUPPORTED.get(
-            src_cloud, f"{cloud_name(src_cloud)}分享直传尚未实现")
-        return jsonify({"ok": False, "message": reason})
-    try:
-        out = handler(share_url, passcode, tgt_cloud, target)
-    except Exception as e:
-        return jsonify({"ok": False, "message": str(e)})
-    jobs = out.get("jobs") or []
-    skipped = out.get("skipped") or []
-    return jsonify({
-        "ok": True,
-        "src_cloud": src_cloud,
-        "src_cloud_name": cloud_name(src_cloud),
-        "tgt_cloud": tgt_cloud,
-        "count": out.get("count") if out.get("count") is not None else len(jobs),
-        "total": out.get("total") or 0,
-        "submitted": len(jobs),
-        "skipped": [{"name": s.get("name"), "size": s.get("size"),
-                     "rel_dir": s.get("rel_dir") or ""}
-                    for s in skipped],
-        "skipped_count": len(skipped),
-        "jobs": [j.to_dict() for j in jobs],
-        "message": (f"已提交 {len(jobs)} 个文件"
-                    + (f"，跳过目标盘已有的 {len(skipped)} 个" if skipped else "")
-                    + (f"；{out.get('note')}" if out.get("note") else "")),
-    })
-
-
 @app.route("/api/transfer/submit", methods=["POST"])
 def api_transfer_submit():
     d = request.get_json(silent=True) or {}
@@ -1967,10 +1496,7 @@ def api_transfer_start_batch():
                     src_cloud=job.src_cloud, fid=fid, name=job.name, size=job.size,
                     tgt_cloud=job.tgt_cloud, target=job.target_id or "",
                     delete_after=job.delete_after,
-                    rel_dir=getattr(job, "rel_dir", ""),
-                    # 分享任务重试带上分享上下文（stoken 过期由
-                    # QuarkShareClient 取链时自动重换）
-                    share=getattr(job, "share", None))
+                    rel_dir=getattr(job, "rel_dir", ""))
                 started += 1
             except Exception:
                 failed.append(job.name)
@@ -2021,10 +1547,7 @@ def api_transfer_retry():
                 src_cloud=old.src_cloud, fid=fid, name=old.name, size=old.size,
                 tgt_cloud=old.tgt_cloud, target=old.target_id or "",
                 delete_after=old.delete_after,
-                rel_dir=getattr(old, "rel_dir", ""),
-                # 分享任务重试带上分享上下文（stoken 过期由
-                # QuarkShareClient 取链时自动重换）
-                share=getattr(old, "share", None))
+                rel_dir=getattr(old, "rel_dir", ""))
             return jsonify({"ok": True, "job": job.to_dict()})
         except Exception as e:
             return jsonify({"ok": False, "message": str(e)})
@@ -2057,10 +1580,7 @@ def api_transfer_retry_batch():
                 src_cloud=old.src_cloud, fid=fid, name=old.name, size=old.size,
                 tgt_cloud=old.tgt_cloud, target=old.target_id or "",
                 delete_after=old.delete_after,
-                rel_dir=getattr(old, "rel_dir", ""),
-                # 分享任务重试带上分享上下文（stoken 过期由
-                # QuarkShareClient 取链时自动重换）
-                share=getattr(old, "share", None))
+                rel_dir=getattr(old, "rel_dir", ""))
             retried += 1
         except Exception:
             failed.append(old.name)
@@ -2177,6 +1697,55 @@ def api_logs():
         store.clear_logs()
         return jsonify({"ok": True})
     return jsonify(store.list_logs(limit=int(request.args.get("limit") or 200)))
+
+
+def _logs_export_payload(fmt, limit):
+    """导出日志：返回 (body_bytes, filename, mimetype)。
+
+    失败记录（联通改名失败、传输失败）都在 logs 表里，message 中含
+    原名、试过的名字、错误，ts 含时间；导出成文件方便拿着单子人工改。
+    """
+    rows = store.list_logs(limit=limit)
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime())
+    if fmt == "csv":
+        import csv
+        import io
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["id", "time", "level", "message"])
+        for r in rows:
+            t = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["ts"]))
+            w.writerow([r["id"], t, r.get("level", ""), r.get("message", "")])
+        # utf-8-sig：Excel 打开中文不乱码
+        return (buf.getvalue().encode("utf-8-sig"),
+                f"cloud-sync-logs-{stamp}.csv", "text/csv; charset=utf-8")
+    out = [{
+        "id": r["id"],
+        "ts": r["ts"],
+        "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["ts"])),
+        "level": r.get("level", ""),
+        "message": r.get("message", ""),
+    } for r in rows]
+    return (json.dumps(out, ensure_ascii=False, indent=2).encode("utf-8"),
+            f"cloud-sync-logs-{stamp}.json", "application/json; charset=utf-8")
+
+
+@app.route("/api/logs/export", methods=["GET"])
+def api_logs_export():
+    fmt = (request.args.get("format") or "json").lower()
+    if fmt not in ("json", "csv"):
+        fmt = "json"
+    try:
+        limit = int(request.args.get("limit") or 2000)
+    except ValueError:
+        limit = 2000
+    limit = max(1, min(limit, 2000))  # logs 表只保留最近 2000 条
+    body, filename, mimetype = _logs_export_payload(fmt, limit)
+    return Response(
+        body,
+        mimetype=mimetype,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
 
 
 @app.route("/")

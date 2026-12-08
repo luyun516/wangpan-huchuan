@@ -18,6 +18,7 @@ import base64
 import hashlib
 import json
 import random
+import re
 import time
 
 import requests
@@ -234,13 +235,38 @@ def aes_cbc_decrypt(data, key, iv=IV):
 
 # ---------------- 客户端 ----------------
 
+# ---------------- 联通 4444 改名：变形写法还原成真名 ----------------
+_CJK = r"\u4e00-\u9fff"
+
+
+def restore_wopan_dir_name(name):
+    """把联通建目录时被 4444 拦下的变形写法还原成真名。
+
+    只做三件事：去掉开头的单个拉丁字母+空格、去掉中文之间的点、去掉
+    中文之间的空格。还原后为空、只剩 1~2 个字符、或与原名相同 → 还原
+    失败，返回 ""（调用方改用数字名兜底，不要瞎猜名字）。
+    正常名字（如“Season 1（HQ.DV.60fps）”）不受影响，返回 ""。
+    """
+    s = (name or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"^[A-Za-z]\s+", "", s)
+    s = re.sub(r"(?<=[%s])\.(?=[%s])" % (_CJK, _CJK), "", s)
+    s = re.sub(r"(?<=[%s])\s+(?=[%s])" % (_CJK, _CJK), "", s)
+    s = s.strip()
+    if not s or len(s) < 3 or s == (name or "").strip():
+        return ""
+    return s
+
+
 class WoPanClient:
     def __init__(self, refresh_token="", access_token="", family_id="",
-                 on_token=None, timeout=60):
+                 on_token=None, timeout=60, on_log=None):
         self.refresh_token = (refresh_token or "").strip()
         self.access_token = (access_token or "").strip()
         self.family_id = (family_id or "").strip()
         self.on_token = on_token          # 回调(new_access, new_refresh) 供持久化
+        self.on_log = on_log              # 回调(message, level)，改名事件记进控制台日志
         self.timeout = timeout
         self._zone_url = ""
         self._classify = None
@@ -489,8 +515,18 @@ class WoPanClient:
         """只返回子目录，供目标目录选择器用。"""
         return [x for x in self.list_all(dir_id) if x.get("is_dir")]
 
-    def make_dir(self, parent_id, name):
-        """创建目录，返回新建目录 id。"""
+    def _find_dir_id(self, parent_id, name):
+        """在 parent_id 下找同名子目录，找到返回 id，没找到返回 ""。"""
+        try:
+            for it in self.list_all(parent_id or "0"):
+                if it.get("is_dir") and it.get("name") == name:
+                    return str(it.get("id") or "")
+        except Exception:
+            pass
+        return ""
+
+    def _make_dir_once(self, parent_id, name):
+        """调一次建目录接口，返回新建目录 id（不做任何改名重试）。"""
         param = {
             "spaceType": self.space_type,
             "parentId": parent_id or "0",
@@ -503,6 +539,112 @@ class WoPanClient:
         if isinstance(data, dict):
             return str(data.get("id") or data.get("directoryId") or "")
         return ""
+
+    def _rename_log(self, message, level="info"):
+        """改名事件记进控制台日志。on_log 未接时静默跳过；记日志绝不
+        能影响传输。on_log 约定为 store.log(message, level)。"""
+        fn = getattr(self, "on_log", None)
+        if fn is None:
+            return
+        try:
+            fn(message, level)
+        except Exception:
+            pass
+
+    def make_dir(self, parent_id, name):
+        """创建目录，返回新建目录 id。
+
+        联通建目录报 4444（文件夹名含敏感词）时自动改名重试：先把变形
+        写法还原成真名（如“D 大.生.意.人”→“大生意人”，已存在的真名
+        目录直接复用）；还原不出来（变空、只剩 1~2 个字符、与原名相同）
+        时改用数字名 1、2、3……（跳过已存在的）直到建成功为止；还原后
+        的名字也被拒时同样落到数字名。非 4444 错误直接报出，不重试。
+        返回的是实际建好（或复用）的目录 id，上层用这个 id 继续建子
+        目录、传文件。
+
+        每次 4444 和每次重试的结果都经 on_log 记进控制台日志；原名、
+        真名、数字名全被拒时，异常消息里带完整改名轨迹（原名、试过的
+        每个名字、最后的错误），上层任务错误和日志里都能看到。
+        """
+        try:
+            return self._make_dir_once(parent_id, name)
+        except WoPanError as e:
+            if "4444" not in str(e):
+                raise
+            first_err = e
+        # 4444：记下这次改名
+        tried = [(name, "4444")]  # （名字，失败原因），供最终失败时对账
+        self._rename_log(
+            f"[联通改名] “{name}”建目录被拒（4444 敏感词），尝试改名",
+            "warning")
+        # 先还原真名
+        restored = restore_wopan_dir_name(name)
+        if restored:
+            existing = self._find_dir_id(parent_id, restored)
+            if existing:
+                self._rename_log(
+                    f"[联通改名] “{name}”→“{restored}”复用已有目录", "info")
+                return existing
+            try:
+                nid = self._make_dir_once(parent_id, restored)
+                self._rename_log(
+                    f"[联通改名] “{name}”→“{restored}”已建好", "info")
+                return nid
+            except WoPanError as e:
+                if "4444" not in str(e):
+                    if "已存在" in str(e):
+                        existing = self._find_dir_id(parent_id, restored)
+                        if existing:
+                            self._rename_log(
+                                f"[联通改名] “{name}”→“{restored}”复用已有目录",
+                                "info")
+                            return existing
+                    raise
+                tried.append((restored, "4444"))
+                self._rename_log(
+                    f"[联通改名] “{restored}”也被拒（4444），改用数字名",
+                    "warning")
+                # 还原后的名字也被拒，落到数字名
+        else:
+            self._rename_log(
+                f"[联通改名] “{name}”还原不出真名，改用数字名", "warning")
+        # 数字名兜底：1、2、3……，跳过已存在的
+        n = 1
+        while n <= 100:
+            num = str(n)
+            if self._find_dir_id(parent_id, num):
+                n += 1
+                continue
+            try:
+                nid = self._make_dir_once(parent_id, num)
+                self._rename_log(
+                    f"[联通改名] “{name}”→“{num}”已建好", "info")
+                return nid
+            except WoPanError as e:
+                if "4444" not in str(e):
+                    if "已存在" in str(e):
+                        n += 1
+                        continue
+                    raise
+                tried.append((num, "4444"))
+                self._rename_log(
+                    f"[联通改名] 数字名“{num}”也被拒（4444）", "warning")
+                n += 1
+                continue
+        # 全部失败：异常消息带完整轨迹（原名、试过的每个名字、最后的错误）
+        parts = [f"“{nm}”（{rs}）" for nm, rs in tried if not nm.isdigit()]
+        nums = [int(nm) for nm, _ in tried if nm.isdigit()]
+        if nums:
+            if len(nums) == 1:
+                parts.append(f"“{nums[0]}”（4444）")
+            elif nums == list(range(nums[0], nums[0] + len(nums))):
+                parts.append(f"数字名“{nums[0]}”~“{nums[-1]}”（4444）")
+            else:
+                parts += [f"“{n}”（4444）" for n in nums]
+        trail = "→".join(parts)
+        msg = f"{first_err}；改名均失败：{trail}"
+        self._rename_log(f"[联通改名] {msg}", "error")
+        raise WoPanError(msg)
 
     def ensure_dir(self, rel_dir, parent_id="0"):
         """按相对路径逐级建目录，返回最末级 id。rel_dir 为空直接返回 parent_id。"""

@@ -132,7 +132,7 @@ tr:hover td{background:rgba(47,128,237,.06)}
 code{background:var(--panel-2);padding:2px 6px;border-radius:5px;font-size:12px}
 .logline{font-family:ui-monospace,Menlo,monospace;font-size:12.3px;padding:5px 0;border-bottom:1px solid rgba(47,128,237,.12);display:flex;gap:10px}
 .logline time{color:var(--muted);flex-shrink:0}
-.logline.error{color:#d6455e} .logline.warn{color:#b8801a}
+.logline.error{color:#d6455e} .logline.warn,.logline.warning{color:#b8801a}
 .cloud-block{border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px;background:rgba(255,255,255,.55)}
 .cloud-block h4{font-size:14px;margin-bottom:4px}
 
@@ -230,16 +230,7 @@ code{background:var(--panel-2);padding:2px 6px;border-radius:5px;font-size:12px}
 .drive-card.off:hover{transform:none;border-color:#dde7f2;box-shadow:none}
 .drive-card.off .drive-logo{box-shadow:none;opacity:.75}
 .drive-card.off .drive-name{color:#8a9bb0}
-/* ---- 卡片下分享直传输入条（目标=本卡网盘，来源按链接域名识别） ---- */
 .drive-cell{display:flex;flex-direction:column;gap:8px}
-.share-bar{display:flex;gap:6px;align-items:center}
-.share-bar input{flex:1;min-width:0;height:34px;padding:0 10px;font-size:12px;border:1px solid var(--line);
-  border-radius:9px;background:#fff;color:var(--text);outline:none}
-.share-bar input:focus{border-color:#9fc3ec;box-shadow:0 0 0 3px rgba(47,128,237,.12)}
-.share-bar button{flex-shrink:0;height:34px;padding:0 12px;font-size:12.5px;font-weight:700;border:none;border-radius:9px;
-  background:linear-gradient(135deg,#4a9ef8,#2f80ed);color:#fff;cursor:pointer}
-.share-bar button:disabled{opacity:.55;cursor:not-allowed}
-.share-bar.off{opacity:.5;pointer-events:none}
 /* ---- 盘内目录页 ---- */
 .db-head{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .db-logo{width:40px;height:40px;border-radius:12px;display:flex;align-items:center;justify-content:center;
@@ -272,6 +263,7 @@ code{background:var(--panel-2);padding:2px 6px;border-radius:5px;font-size:12px}
     <button data-pane="transfer">传输列表 <span id="transfer-badge" class="badge" style="display:none"></span></button>
     <button data-pane="done">历史记录</button>
     <button data-pane="login">配置登录</button>
+    <button data-pane="logs">运行日志</button>
   </nav>
   <div class="side-foot">本机服务运行中<br><b>127.0.0.1:8028</b></div>
 </aside>
@@ -297,11 +289,6 @@ code{background:var(--panel-2);padding:2px 6px;border-radius:5px;font-size:12px}
         <button class="btn sm ghost" onclick="switchPane('drives')">← 返回网盘</button>
         <div class="db-logo" id="b-logo">·</div>
         <div class="meta" id="b-sub"></div>
-      </div>
-      <div class="share-bar" style="margin:0 0 10px">
-        <input id="share-in-browse" placeholder="粘贴分享链接传到当前目录"
-          onkeydown="if(event.key==='Enter'){event.preventDefault();submitBrowseShareLink()}">
-        <button onclick="submitBrowseShareLink()">存入</button>
       </div>
       <div class="row" style="gap:6px;flex-wrap:wrap;margin-bottom:10px">
         <button class="btn sm ghost" onclick="wUp()">上一级</button>
@@ -404,6 +391,21 @@ code{background:var(--panel-2);padding:2px 6px;border-radius:5px;font-size:12px}
           <tbody id="done-body"><tr><td colspan="2" class="empty">正在读取…</td></tr></tbody>
         </table>
       </div>
+    </div>
+  </section>
+
+  <section class="pane" id="pane-logs">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:10px">
+        <h3 style="margin:0">运行日志</h3>
+        <div class="row" style="gap:6px">
+          <button class="btn sm ghost" onclick="loadLogs()">刷新</button>
+          <button class="btn sm ghost" onclick="exportLogs('csv')">导出 CSV</button>
+          <button class="btn sm ghost" onclick="exportLogs('json')">导出 JSON</button>
+          <button class="btn sm ghost" onclick="clearLogs()">清空日志</button>
+        </div>
+      </div>
+      <div class="scroll" style="max-height:calc(100vh - 250px)" id="log-body"><div class="empty">正在读取…</div></div>
     </div>
   </section>
 
@@ -845,7 +847,6 @@ async function wGo(fid, name){
   const id = fid === "__root__" ? "" : fid;
   if(fid === "__root__"){ _w.stack = []; }
   _w.cur = {id, name: name || "根目录"};
-  wRenderCrumb();
   const list = $("w-list");
   list.innerHTML = '<div class="empty">正在读取目录…</div>';
   let j;
@@ -935,29 +936,7 @@ function renderDrives(){
     </div></div>`;
   }).join("");
 }
-/* ---- 盘内目录页分享直传：粘贴分享链接 → 传到当前浏览的目录 ---- */
-async function submitBrowseShareLink(){
-  const inp = $("share-in-browse");
-  const url = (inp && inp.value || "").trim();
-  if(!url) return toast("请先粘贴分享链接", false);
-  const sel = $("w-src-cloud");
-  const tgtKey = sel ? sel.value : "";
-  if(!tgtKey) return toast("请先选择目标网盘", false);
-  const btn = inp ? inp.parentElement.querySelector("button") : null;
-  if(btn) btn.disabled = true;
-  try{
-    const r = await api("/api/transfer/share_submit", {method:"POST", body: JSON.stringify({
-      share_url: url, tgt_cloud: tgtKey, target: _w.cur.id || "", delete_after: false})});
-    if(!r.ok) return toast(r.message || "提交失败", false);
-    if(inp) inp.value = "";
-    toast(r.message || `已提交 ${r.submitted || 0} 个任务`, true);
-    setTimeout(() => { switchPane("transfer"); loadTransfer(); }, 350);
-  }catch(e){
-    toast("提交失败：" + (e.message || e), false);
-  }finally{
-    if(btn) btn.disabled = false;
-  }
-}
+
 function openDrive(key){
   const sel = $("w-src-cloud"); if(sel) sel.value = key;
   const c = _clouds.find(x => x.key === key) || {key, name: key};
@@ -972,25 +951,12 @@ function openDrive(key){
   switchPane("browse");
   wGo("__root__");
 }
-function wRenderCrumb(){
-  // 面包屑已去掉；只更新分享框 placeholder 显示当前目录
-  const sel = $("w-src-cloud");
-  const c = _clouds.find(x => x.key === (sel ? sel.value : "")) || {};
-  const inp = $("share-in-browse");
-  if(inp){
-    const segs = _w.stack.map(p => p.name);
-    if(_w.cur.id) segs.push(_w.cur.name);
-    const where = segs.length ? segs.join(" / ") : "根目录";
-    inp.placeholder = "粘贴分享链接传到" + (c.name || "") + " / " + where;
-  }
-}
 function wCrumb(i){
   const p = _w.stack[i];
   if(!p) return;
   const keep = _w.stack.slice(0, i);
   wGo(p.id, p.name);
   _w.stack = keep;
-  wRenderCrumb();
 }
 function wToggle(id, name, size, isDir){
   if(_w.sel.has(id)) _w.sel.delete(id);
@@ -1428,6 +1394,7 @@ async function loadLogs(){
   }).join("");
 }
 async function clearLogs(){ await api("/api/logs", {method:"DELETE"}); loadLogs(); }
+function exportLogs(fmt){ window.open("/api/logs/export?format=" + (fmt || "csv") + "&limit=2000", "_blank"); }
 
 /* ---------- 初始化 ---------- */
 (async function init(){

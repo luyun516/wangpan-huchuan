@@ -63,6 +63,9 @@ def _wopan_client(store):
         access_token=store.get_setting("wopan_access_token", ""),
         family_id=store.get_setting("wopan_family_id", ""),
         on_token=_on_token,
+        # 改名事件（4444 重试）经 store.log 记进控制台日志，可在日志页
+        # 查看、导出；没接时客户端内部静默跳过。
+        on_log=store.log,
     )
 
 
